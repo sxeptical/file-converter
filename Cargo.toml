@@ -1,0 +1,18 @@
+[package]
+name = "file-converter"
+version = "0.2.0"
+edition = "2021"
+description = "A local file converter for images, audio, documents, and video"
+
+[dependencies]
+anyhow = "1"
+image = "0.25"
+symphonia = { version = "0.5", features = ["all"] }
+hound = "3.5"
+pulldown-cmark = "0.13"
+printpdf = "0.5"
+csv = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+eframe = "0.34"
+rfd = "0.15"
