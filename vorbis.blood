@@ -1,0 +1,108 @@
+namespace file_converter.vorbis
+
+/// Rebuilds a native FLAC stream from the packets of an Ogg FLAC stream (the Xiph
+/// "FLAC-to-Ogg" mapping): the identification packet carries `fLaC` and STREAMINFO,
+/// and every audio packet is one FLAC frame, which starts with byte 0xFF.
+priv fn ogg_flac_stream(packets: [Vec<u8>]) -> Vec<u8> fails { file_converter.ConvertError } {
+    if packets.len() == 0u64 || packets[0].len() < 51u64 {
+        fail file_converter.convert_error("Ogg FLAC: the identification header is truncated")
+    }
+    let head = packets[0].view_of()
+    if head[9] != 'f' || head[10] != 'L' || head[11] != 'a' || head[12] != 'C' || (head[13] & 0x7F) != 0 {
+        fail file_converter.convert_error("Ogg FLAC: the identification header is malformed")
+    }
+    let out: Vec<u8> = []
+    for i in 9..51u64 {
+        // STREAMINFO is the only metadata block kept, so mark it as the last one.
+        if i == 13u64 { out.push(head[i] | 0x80) } else { out.push(head[i]) }
+    }
+    let total: u64 = 0
+    for p in 1..packets.len() {
+        let packet = packets[p].view_of()
+        if packet.len() == 0u64 || packet[0] != 0xFF { continue }
+        total += packet.len()
+        if total > file_converter.MAX_INPUT_BYTES {
+            fail file_converter.convert_error("Ogg FLAC: the stream is too large")
+        }
+        for k in 0..packet.len() {
+            out.push(packet[k])
+        }
+    }
+    out
+}
+
+/// Decodes an Ogg container holding Vorbis or FLAC audio.
+///
+/// Implements the Ogg page layer (RFC 3533) and Vorbis I decoding from the
+/// Xiph specifications. Other codecs (Opus, Speex, Theora) are rejected with a
+/// clear message. Multiplexed Ogg groups select their Vorbis
+/// stream; chained links with matching sample rate and channel count are
+/// concatenated.
+pub fn decode_ogg(data: [u8]) -> file_converter.Audio fails { file_converter.ConvertError } {
+    let demux = vb_demux_ogg(data)?
+    let streams = demux.streams
+    let samples: Vec<f32> = []
+    let rate: u32 = 0u32
+    let channels: u32 = 0u32
+    let have_audio: bool = false
+    let link: u64 = 0u64
+    while link < demux.link_count {
+        let any_stream: bool = false
+        let first_codec: u8 = 0u8
+        let vorbis_count: u64 = 0u64
+        let vorbis_idx: u64 = 0u64
+        let i: u64 = 0u64
+        while i < streams.len() {
+            if streams[i].link == link {
+                any_stream = true
+                if first_codec == 0u8 { first_codec = streams[i].codec }
+                if streams[i].codec == 1u8 {
+                    vorbis_count += 1u64
+                    if vorbis_count == 1u64 { vorbis_idx = i }
+                }
+            }
+            i += 1u64
+        }
+        if vorbis_count == 0u64 {
+            if any_stream {
+                if first_codec == 3u8 && demux.link_count == 1u64 {
+                    for n in 0..streams.len() {
+                        if streams[n].codec == 3u8 {
+                            let native = ogg_flac_stream(streams[n].packets.view_of())?
+                            return file_converter.audio.flac_input_decode(native.view_of())?
+                        }
+                    }
+                }
+                fail vb_unsupported_codec(first_codec)
+            }
+        } else if vorbis_count > 1u64 {
+            fail file_converter.convert_error(
+                "Ogg Vorbis: multiple multiplexed Vorbis streams in one link are not supported",
+            )
+        } else {
+            let audio = vb_decode_stream(streams[vorbis_idx].packets.view_of())?
+            if !have_audio {
+                rate = audio.rate
+                channels = audio.channels
+                have_audio = true
+            } else if audio.rate != rate || audio.channels != channels {
+                fail file_converter.convert_error(
+                    "Ogg Vorbis: chained links have different sample rates or channel counts",
+                )
+            }
+            if audio.samples.len() > file_converter.MAX_AUDIO_SAMPLES - samples.len() {
+                fail file_converter.convert_error("decoded audio exceeds the sample limit")
+            }
+            let k: u64 = 0u64
+            while k < audio.samples.len() {
+                samples.push(audio.samples[k])
+                k += 1u64
+            }
+        }
+        link += 1u64
+    }
+    if !have_audio {
+        fail file_converter.convert_error("Ogg stream contains no Vorbis audio stream")
+    }
+    file_converter.Audio { samples, rate, channels }
+}

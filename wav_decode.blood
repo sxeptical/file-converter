@@ -1,0 +1,428 @@
+namespace file_converter.audio
+
+priv const WAV_MAX_CHANNELS: u32 = 26u32
+
+priv const WAV_GUID_TAIL: [u8; 12] = [
+    0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
+]
+
+priv const MS_ADAPT: [i32; 16] = [
+    230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230,
+]
+
+priv const MS_COEF_A: [i32; 7] = [256, 512, 0, 192, 240, 460, 392]
+priv const MS_COEF_B: [i32; 7] = [0, -256, 0, 64, 0, -208, -232]
+
+priv const IMA_STEP: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487,
+    12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+priv const IMA_INDEX: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
+
+@derive(Copy)
+priv struct WavFormat {
+    kind: u8
+    channels: u32
+    rate: u32
+    block_align: u32
+    bits: u32
+}
+
+priv fn parse_wav_fmt(data: [u8], off: u64, size: u64) -> WavFormat fails { file_converter.ConvertError } {
+    if size < 16u64 {
+        fail audio_err("malformed stream: wav: malformed fmt chunk")
+    }
+    if off > data.len() || data.len() - off < size {
+        fail audio_err("end of stream")
+    }
+    let tag: u16 = std.bytes.load_u16_le(data, off)
+    let channels: u32 = std.bytes.load_u16_le(data, off + 2u64).to_u32()
+    let rate: u32 = std.bytes.load_u32_le(data, off + 4u64)
+    let block_align: u32 = std.bytes.load_u16_le(data, off + 12u64).to_u32()
+    let bits: u32 = std.bytes.load_u16_le(data, off + 14u64).to_u32()
+    if channels == 0u32 || channels > WAV_MAX_CHANNELS {
+        fail audio_err("malformed stream: riff: invalid channel count")
+    }
+    if rate == 0u32 {
+        fail audio_err("malformed stream: wav: sample rate is zero")
+    }
+    if block_align == 0u32 {
+        fail audio_err("malformed stream: wav: block align is zero")
+    }
+    let out = WavFormat { kind: 0u8, channels, rate, block_align, bits }
+    let cb: u16 = if size >= 18u64 { std.bytes.load_u16_le(data, off + 16u64) } else { 0u16 }
+    if tag == 0xfffeu16 {
+        if size != 40u64 {
+            fail audio_err("malformed stream: wav: malformed fmt_ext chunk")
+        }
+        if cb != 22u16 {
+            fail audio_err("malformed stream: wav: extra data size not 22 bytes for fmt_ext chunk")
+        }
+        let i: u64 = 0u64
+        while i < 12u64 {
+            if data[off + 28u64 + i] != WAV_GUID_TAIL[i] {
+                fail audio_err("unsupported feature: wav: unsupported fmt_ext sub-type")
+            }
+            i += 1u64
+        }
+        let sub: u32 = std.bytes.load_u32_le(data, off + 24u64)
+        if sub == 1u32 || sub == 6u32 || sub == 7u32 {
+            if sub == 1u32 && bits != 8u32 && bits != 16u32 && bits != 24u32 && bits != 32u32 {
+                fail audio_err("malformed stream: wav: bits per sample for fmt_ext PCM sub-type must be 8, 16, 24 or 32 bits")
+            }
+            out.kind = sub.to_u8()
+        } else if sub == 3u32 {
+            if bits != 32u32 && bits != 64u32 {
+                fail audio_err("malformed stream: wav: bits per sample for fmt_ext IEEE sub-type must be 32 or 64 bits")
+            }
+            out.kind = 3u8
+        } else {
+            if (sub == 2u32 || sub == 0x11u32) && bits % 8u32 != 0u32 {
+                fail audio_err("malformed stream: wav: bits per coded sample for fmt_ext must be a multiple of 8")
+            }
+            fail audio_err("unsupported feature: wav: unsupported fmt_ext sub-type")
+        }
+        return out
+    }
+    if tag == 1u16 {
+        if size != 16u64 && !(size == 18u64 && cb == 0u16) {
+            fail audio_err("malformed stream: wav: malformed fmt_pcm chunk")
+        }
+        if bits != 8u32 && bits != 16u32 && bits != 24u32 && bits != 32u32 {
+            fail audio_err("malformed stream: wav: bits per sample for fmt_pcm must be 8, 16, 24 or 32 bits")
+        }
+        out.kind = 1u8
+        return out
+    }
+    if tag == 3u16 {
+        if size == 18u64 && cb != 0u16 {
+            fail audio_err("malformed stream: wav: extra data not expected for fmt_ieee chunk")
+        }
+        if size != 16u64 && size != 18u64 {
+            fail audio_err("malformed stream: wav: malformed fmt_ieee chunk")
+        }
+        if bits != 32u32 && bits != 64u32 {
+            fail audio_err("malformed stream: wav: bits per sample for fmt_ieee must be 32 or 64 bits")
+        }
+        out.kind = 3u8
+        return out
+    }
+    if tag == 6u16 || tag == 7u16 {
+        if size != 18u64 || cb != 0u16 {
+            if tag == 6u16 {
+                fail audio_err("malformed stream: wav: malformed fmt_alaw chunk")
+            }
+            fail audio_err("malformed stream: wav: malformed fmt_mulaw chunk")
+        }
+        out.kind = tag.to_u8()
+        return out
+    }
+    if tag == 2u16 {
+        if size < 50u64 || cb < 32u16 || size < 18u64 + cb.to_u64() {
+            fail audio_err("malformed stream: wav: malformed fmt_adpcm chunk")
+        }
+        let ncoef: u32 = std.bytes.load_u16_le(data, off + 20u64).to_u32()
+        if ncoef < 7u32 || 22u64 + 4u64 * ncoef.to_u64() > size {
+            fail audio_err("malformed stream: wav: malformed fmt_adpcm chunk")
+        }
+        if channels > 2u32 {
+            fail audio_err("unsupported feature: wav: MS ADPCM supports at most 2 channels")
+        }
+        out.kind = 2u8
+        return out
+    }
+    if tag == 0x11u16 {
+        if size < 20u64 || cb != 2u16 {
+            fail audio_err("malformed stream: wav: malformed fmt_adpcm chunk")
+        }
+        if channels > 2u32 {
+            fail audio_err("unsupported feature: wav: IMA ADPCM supports at most 2 channels")
+        }
+        out.kind = 0x11u8
+        return out
+    }
+    fail audio_err("unsupported feature: wav: unsupported wave format")
+}
+
+priv fn decode_wav_linear(
+    data: [u8],
+    off: u64,
+    available: u64,
+    fmt: WavFormat,
+) -> file_converter.Audio fails { file_converter.ConvertError } {
+    let bps: u64 = if fmt.kind == 6u8 || fmt.kind == 7u8 {
+        1u64
+    } else {
+        (fmt.bits / 8u32).to_u64()
+    }
+    let frame_bytes: u64 = fmt.channels.to_u64() * bps
+    let frames: u64 = available / frame_bytes
+    let total: u64 = frames * fmt.channels.to_u64()
+    if total > file_converter.MAX_AUDIO_SAMPLES {
+        fail audio_err("decoded audio exceeds the sample limit")
+    }
+    let samples: Vec<f32> = Vec.with_capacity<f32>(total)
+    let at: u64 = 0u64
+    while at < total {
+        let p: u64 = off + at * bps
+        let v: f32 = if fmt.kind == 1u8 {
+            if fmt.bits == 8u32 {
+                scale_signed_bits(data[p].to_i32() - 128i32, 8u8)
+            } else if fmt.bits == 16u32 {
+                scale_signed_bits(std.bytes.load_i16_le(data, p).to_i32(), 16u8)
+            } else if fmt.bits == 24u32 {
+                scale_signed_bits(std.bytes.load_i24_le(data, p), 24u8)
+            } else {
+                scale_signed_bits(std.bytes.load_i32_le(data, p), 32u8)
+            }
+        } else if fmt.kind == 3u8 {
+            if fmt.bits == 32u32 {
+                std.f32.from_bits(std.bytes.load_u32_le(data, p))
+            } else {
+                std.f64.from_bits(std.bytes.load_u64_le(data, p)).to_f32()
+            }
+        } else if fmt.kind == 6u8 {
+            scale_signed_bits(alaw_to_i16(data[p]).to_i32(), 16u8)
+        } else {
+            scale_signed_bits(ulaw_to_i16(data[p]).to_i32(), 16u8)
+        }
+        samples.push(v)
+        at += 1u64
+    }
+    file_converter.Audio { samples, rate: fmt.rate, channels: fmt.channels }
+}
+
+priv fn decode_wav_ms(
+    data: [u8],
+    off: u64,
+    available: u64,
+    fmt: WavFormat,
+) -> file_converter.Audio fails { file_converter.ConvertError } {
+    let ch: u64 = fmt.channels.to_u64()
+    let block_size: u64 = fmt.block_align.to_u64()
+    let header_bytes: u64 = 7u64 * ch
+    let blocks: u64 = available / block_size
+    if block_size < header_bytes {
+        return file_converter.Audio { samples: [], rate: fmt.rate, channels: fmt.channels }
+    }
+    let dbytes: u64 = block_size - header_bytes
+    let steps: u64 = (dbytes * 2u64) / ch
+    let per_block: u64 = (2u64 + steps) * ch
+    if blocks > file_converter.MAX_AUDIO_SAMPLES / per_block {
+        fail audio_err("decoded audio exceeds the sample limit")
+    }
+    let total: u64 = blocks * per_block
+    let samples: Vec<f32> = Vec.with_capacity<f32>(total)
+    let bi: u64 = 0u64
+    while bi < blocks {
+        let base: u64 = off + bi * block_size
+        let pred: [u32; 2] = [0u32, 0u32]
+        let x1: [i32; 2] = [0i32, 0i32]
+        let x2: [i32; 2] = [0i32, 0i32]
+        let delta: [i32; 2] = [0i32, 0i32]
+        let ok = true
+        let c: u64 = 0u64
+        while c < ch {
+            let p: u32 = data[base + c].to_u32()
+            pred[c] = p
+            if p >= 7u32 { ok = false }
+            delta[c] = std.bytes.load_i16_le(data, base + ch + 2u64 * c).to_i32()
+            x1[c] = std.bytes.load_i16_le(data, base + 3u64 * ch + 2u64 * c).to_i32()
+            x2[c] = std.bytes.load_i16_le(data, base + 5u64 * ch + 2u64 * c).to_i32()
+            c += 1u64
+        }
+        if ok {
+            c = 0u64
+            while c < ch {
+                samples.push(scale_signed_bits(x2[c], 16u8))
+                c += 1u64
+            }
+            c = 0u64
+            while c < ch {
+                samples.push(scale_signed_bits(x1[c], 16u8))
+                c += 1u64
+            }
+            let step: u64 = 0u64
+            while step < steps {
+                let dpos: u64 = base + header_bytes + (if ch == 1u64 { step / 2u64 } else { step })
+                let bval: u8 = data[dpos]
+                c = 0u64
+                while c < ch {
+                    let nib: u8 = if ch == 1u64 {
+                        if step % 2u64 == 0u64 { bval >> 4u8 } else { bval & 0x0fu8 }
+                    } else if c == 0u64 {
+                        bval >> 4u8
+                    } else {
+                        bval & 0x0fu8
+                    }
+                    let p: u64 = pred[c].to_u64()
+                    let acc: i32 = x1[c]
+                        .wrapping_mul(MS_COEF_A[p])
+                        .wrapping_add(x2[c].wrapping_mul(MS_COEF_B[p]))
+                    let pr: i32 = acc / 256i32
+                    let sn: i32 = if nib >= 8u8 { nib.to_i32() - 16i32 } else { nib.to_i32() }
+                    let raw: i32 = pr.wrapping_add(sn.wrapping_mul(delta[c]))
+                    let v: i32 = if raw > 32767i32 {
+                        32767i32
+                    } else if raw < -32768i32 {
+                        -32768i32
+                    } else {
+                        raw
+                    }
+                    x2[c] = x1[c]
+                    x1[c] = v
+                    let next_delta: i32 = MS_ADAPT[nib.to_u64()].wrapping_mul(delta[c]) >> 8
+                    delta[c] = if next_delta < 16i32 { 16i32 } else { next_delta }
+                    samples.push(scale_signed_bits(v, 16u8))
+                    c += 1u64
+                }
+                step += 1u64
+            }
+        }
+        bi += 1u64
+    }
+    file_converter.Audio { samples, rate: fmt.rate, channels: fmt.channels }
+}
+
+priv fn decode_wav_ima(
+    data: [u8],
+    off: u64,
+    available: u64,
+    fmt: WavFormat,
+) -> file_converter.Audio fails { file_converter.ConvertError } {
+    let ch: u64 = fmt.channels.to_u64()
+    let block_size: u64 = fmt.block_align.to_u64()
+    let header_bytes: u64 = 4u64 * ch
+    let blocks: u64 = available / block_size
+    if block_size < header_bytes {
+        return file_converter.Audio { samples: [], rate: fmt.rate, channels: fmt.channels }
+    }
+    let dbytes: u64 = block_size - header_bytes
+    let usable: u64 = if ch == 2u64 { (dbytes / 8u64) * 8u64 } else { dbytes }
+    let steps: u64 = if ch == 2u64 { usable } else { dbytes * 2u64 }
+    let per_block: u64 = (1u64 + steps) * ch
+    if blocks > file_converter.MAX_AUDIO_SAMPLES / per_block {
+        fail audio_err("decoded audio exceeds the sample limit")
+    }
+    let total: u64 = blocks * per_block
+    let samples: Vec<f32> = Vec.with_capacity<f32>(total)
+    let bi: u64 = 0u64
+    while bi < blocks {
+        let base: u64 = off + bi * block_size
+        let state: [i32; 2] = [0i32, 0i32]
+        let index: [i32; 2] = [0i32, 0i32]
+        let c: u64 = 0u64
+        while c < ch {
+            let start: i32 = std.bytes.load_i16_le(data, base + 4u64 * c).to_i32()
+            let raw_idx: i32 = data[base + 4u64 * c + 2u64].to_i32()
+            state[c] = start
+            index[c] = if raw_idx > 88i32 { 88i32 } else { raw_idx }
+            samples.push(scale_signed_bits(start, 16u8))
+            c += 1u64
+        }
+        let step: u64 = 0u64
+        while step < steps {
+            c = 0u64
+            while c < ch {
+                let nib: u8 = if ch == 1u64 {
+                    let byte_at: u64 = base + header_bytes + step / 2u64
+                    let bval: u8 = data[byte_at]
+                    if step % 2u64 == 0u64 { bval & 0x0fu8 } else { bval >> 4u8 }
+                } else {
+                    let group: u64 = step / 8u64
+                    let within: u64 = step % 8u64
+                    let byte_at: u64 = base + header_bytes + group * 8u64 + c * 4u64 + within / 2u64
+                    let bval: u8 = data[byte_at]
+                    if within % 2u64 == 0u64 { bval & 0x0fu8 } else { bval >> 4u8 }
+                }
+                let n: i32 = nib.to_i32()
+                let mag: i32 = n & 7i32
+                let st: i32 = IMA_STEP[index[c].to_u64()]
+                let diff: i32 = ((2i32 * mag + 1i32) * st) >> 3
+                let cur: i32 = state[c]
+                let next: i32 = if (n & 8i32) != 0i32 { cur - diff } else { cur + diff }
+                let v: i32 = if next > 32767i32 {
+                    32767i32
+                } else if next < -32768i32 {
+                    -32768i32
+                } else {
+                    next
+                }
+                state[c] = v
+                let ni: i32 = index[c] + IMA_INDEX[mag.to_u64()]
+                index[c] = if ni < 0i32 { 0i32 } else if ni > 88i32 { 88i32 } else { ni }
+                samples.push(scale_signed_bits(v, 16u8))
+                c += 1u64
+            }
+            step += 1u64
+        }
+        bi += 1u64
+    }
+    file_converter.Audio { samples, rate: fmt.rate, channels: fmt.channels }
+}
+
+/// Decodes a RIFF/WAVE stream (PCM, float, A-law, mu-law, MS or IMA ADPCM).
+pub fn wav_decode(data: [u8]) -> file_converter.Audio fails { file_converter.ConvertError } {
+    if !tag_is(data, 0u64, b"RIFF") {
+        fail audio_err("unsupported feature: core (probe): no suitable format reader found")
+    }
+    if data.len() < 12u64 {
+        fail audio_err("end of stream")
+    }
+    if !tag_is(data, 8u64, b"WAVE") {
+        fail audio_err("unsupported feature: core (probe): no suitable format reader found")
+    }
+    let riff_size: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    let parent_end: u64 = 8u64 + riff_size
+    let pos: u64 = 12u64
+    let have_fmt = false
+    let have_data = false
+    let data_off: u64 = 0u64
+    let data_size: u64 = 0u64
+    let fmt = WavFormat { kind: 0u8, channels: 0u32, rate: 0u32, block_align: 0u32, bits: 0u32 }
+    let scanning = true
+    while scanning {
+        if pos + 8u64 > parent_end { break }
+        if pos + 8u64 > data.len() { fail audio_err("end of stream") }
+        let size: u64 = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+        let body: u64 = pos + 8u64
+        let chunk_end: u64 = body + size
+        if chunk_end > parent_end {
+            fail audio_err("malformed stream: riff: chunk length exceeds parent (list) chunk length")
+        }
+        if tag_is(data, pos, b"fmt ") {
+            if chunk_end > data.len() { fail audio_err("end of stream") }
+            fmt = parse_wav_fmt(data, body, size)?
+            have_fmt = true
+        } else if tag_is(data, pos, b"data") {
+            data_off = body
+            data_size = size
+            have_data = true
+            break
+        }
+        pos = chunk_end + (size & 1u64)
+    }
+    if !have_data {
+        fail audio_err("unsupported feature: wav: missing data chunk")
+    }
+    if !have_fmt {
+        fail audio_err("malformed stream: wav: missing fmt chunk")
+    }
+    let available: u64 = if data_off >= data.len() {
+        0u64
+    } else {
+        let rem: u64 = data.len() - data_off
+        if data_size < rem { data_size } else { rem }
+    }
+    if fmt.kind == 2u8 {
+        return decode_wav_ms(data, data_off, available, fmt)?
+    }
+    if fmt.kind == 0x11u8 {
+        return decode_wav_ima(data, data_off, available, fmt)?
+    }
+    decode_wav_linear(data, data_off, available, fmt)?
+}

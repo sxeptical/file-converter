@@ -1,0 +1,37 @@
+namespace file_converter
+
+/// Options for one conversion.
+@derive(Copy)
+pub struct ConvertOptions {
+    pub quality: Option<u8> = .None
+    pub crf: Option<u32> = .None
+    pub verbose: bool = false
+}
+
+/// Converts `input` to `output`, refusing same-format and cross-category requests.
+pub fn convert(
+    input: str,
+    output: str,
+    from: Format,
+    to: Format,
+    options: ConvertOptions,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ConvertError } {
+    if from == to {
+        fail convert_error(
+            "Input and output formats are the same (${from.label()}). Nothing to convert.",
+        )
+    }
+    let from_cat = from.category()
+    let to_cat = to.category()
+    if from_cat != to_cat {
+        fail convert_error(
+            "Cannot convert between different categories: ${from.label()} (${from_cat.label()}) → ${to.label()} (${to_cat.label()})",
+        )
+    }
+    match from_cat {
+        .Image => file_converter.image.convert_image(input, output, from, to, options.quality, options.verbose)?,
+        .Audio => file_converter.audio.convert_audio(input, output, from, to, options.verbose)?,
+        .Document => file_converter.doc.convert_document(input, output, from, to, options.verbose)?,
+        .Video => file_converter.video.convert_video(input, output, from, to, options.crf, options.verbose)?,
+    }
+}

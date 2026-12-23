@@ -1,0 +1,304 @@
+namespace file_converter.image
+
+priv fn make_image(w: u32, h: u32, kind: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let r = ((x * 7u64 + y * 3u64) % 256u64).to_u8()
+            let g = ((x * 13u64 + y * 5u64) % 256u64).to_u8()
+            let b = ((x * 3u64 + y * 17u64) % 256u64).to_u8()
+            if kind == 1u8 {
+                // grayscale content
+                let gray = ((x * 5u64 + y * 7u64) % 256u64).to_u8()
+                v.push(gray)
+                v.push(gray)
+                v.push(gray)
+                v.push(255u8)
+            } else if kind == 2u8 {
+                // few colors with transparency and partial alpha
+                let pick = (x + y * 3u64) % 5u64
+                if pick == 0u64 {
+                    v.push(17u8)
+                    v.push(34u8)
+                    v.push(51u8)
+                    v.push(0u8)
+                } else if pick == 1u64 {
+                    v.push(200u8)
+                    v.push(10u8)
+                    v.push(20u8)
+                    v.push(255u8)
+                } else if pick == 2u64 {
+                    v.push(10u8)
+                    v.push(220u8)
+                    v.push(30u8)
+                    v.push(128u8)
+                } else if pick == 3u64 {
+                    v.push(40u8)
+                    v.push(50u8)
+                    v.push(230u8)
+                    v.push(255u8)
+                } else {
+                    v.push(250u8)
+                    v.push(240u8)
+                    v.push(20u8)
+                    v.push(255u8)
+                }
+            } else if kind == 3u8 {
+                // opaque gradient with > 256 colors
+                let rr = ((x * 255u64) / std.num.max<u64>(w.to_u64() - 1u64, 1u64)).to_u8()
+                let gg = ((y * 255u64) / std.num.max<u64>(h.to_u64() - 1u64, 1u64)).to_u8()
+                let bb = (((x * 13u64 + y * 29u64 + (x * y) % 97u64) * 7u64) % 256u64).to_u8()
+                v.push(rr)
+                v.push(gg)
+                v.push(bb)
+                v.push(255u8)
+            } else {
+                // general RGBA with partial alpha
+                let a: u8 = if (x + y) % 11u64 == 0u64 { 0u8 } else if (x * y) % 17u64 == 0u64 { 128u8 } else { 255u8 }
+                v.push(r)
+                v.push(g)
+                v.push(b)
+                v.push(a)
+            }
+        }
+    }
+    v
+}
+
+priv fn image_of(w: u32, h: u32, pixels: Vec<u8>) -> image.Image {
+    image.Image { w, h, pixels: pixels.clone() }
+}
+
+priv fn mean_abs_error(a: [u8], b: [u8], pixels: u64) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0..pixels {
+        let p = i * 4u64
+        for c in 0..3u64 {
+            let x = a[p + c].to_i64()
+            let y = b[p + c].to_i64()
+            sum += (if x > y { x - y } else { y - x }).to_u64()
+        }
+    }
+    sum
+}
+
+test "png, webp, bmp and tiff round trips keep pixels exact" {
+    let w = 23u32
+    let h = 17u32
+    let px = make_image(w, h, 0u8)
+    for to in [file_converter.Format.Png, .WebP, .Bmp, .Tiff] {
+        let bytes = encode_image(image_of(w, h, px), to, 90u8)?
+        let loaded = decode_image(bytes.view_of(), to)?
+        assert loaded.image.w == w && loaded.image.h == h
+        assert loaded.image.pixels.len() == px.len()
+        for i in 0..px.len() { assert loaded.image.pixels[i] == px[i] }
+    }
+
+    // Grayscale content and opaque RGB content stay exact too.
+    let gray = make_image(9u32, 5u32, 1u8)
+    let gt = encode_image(image_of(9u32, 5u32, gray), .Tiff, 90u8)?
+    let gl = decode_image(gt.view_of(), .Tiff)?
+    assert gl.channels == 1u8
+    for i in 0..gray.len() { assert gl.image.pixels[i] == gray[i] }
+    let gp = encode_image(image_of(9u32, 5u32, gray), .Png, 90u8)?
+    let gl2 = decode_image(gp.view_of(), .Png)?
+    for i in 0..gray.len() { assert gl2.image.pixels[i] == gray[i] }
+
+    let rgb = make_image(19u32, 13u32, 3u8)
+    let tt = encode_image(image_of(19u32, 13u32, rgb), .Tiff, 90u8)?
+    let tl = decode_image(tt.view_of(), .Tiff)?
+    assert tl.channels == 3u8
+    for i in 0..rgb.len() { assert tl.image.pixels[i] == rgb[i] }
+    let pp = encode_image(image_of(19u32, 13u32, rgb), .Png, 90u8)?
+    let pl = decode_image(pp.view_of(), .Png)?
+    assert pl.channels == 3u8
+    for i in 0..rgb.len() { assert pl.image.pixels[i] == rgb[i] }
+    let wb = encode_image(image_of(19u32, 13u32, rgb), .WebP, 90u8)?
+    let wl = decode_image(wb.view_of(), .WebP)?
+    assert wl.channels == 3u8
+    for i in 0..rgb.len() { assert wl.image.pixels[i] == rgb[i] }
+}
+
+test "jpeg encodes with quality and decodes with bounded error" {
+    let w = 64u32
+    let h = 48u32
+    let n = w.to_u64() * h.to_u64()
+    let px = make_image(w, h, 3u8)
+    let q90 = encode_image(image_of(w, h, px), .Jpeg, 90u8)?
+    let q50 = encode_image(image_of(w, h, px), .Jpeg, 50u8)?
+    let q100 = encode_image(image_of(w, h, px), .Jpeg, 100u8)?
+    let q0 = encode_image(image_of(w, h, px), .Jpeg, 0u8)?
+    assert q90[0] == 0xffu8 && q90[1] == 0xd8u8
+    assert q50.len() < q90.len() && q90.len() < q100.len()
+    // Quality 0 is clamped up to the encoder's minimum rather than failing.
+    assert q0.len() > 100u64 && q0.len() < q50.len()
+    let d90 = decode_image(q90.view_of(), .Jpeg)?
+    assert d90.image.w == w && d90.image.h == h && d90.channels == 3u8
+    let mae90 = mean_abs_error(px.view_of(), d90.image.pixels.view_of(), n)
+    assert mae90 < n * 3u64 * 10u64
+    let d50 = decode_image(q50.view_of(), .Jpeg)?
+    let mae50 = mean_abs_error(px.view_of(), d50.image.pixels.view_of(), n)
+    assert mae50 > mae90
+    // Alpha is dropped: every decoded pixel is opaque.
+    let rgba = make_image(33u32, 21u32, 0u8)
+    let j = encode_image(image_of(33u32, 21u32, rgba), .Jpeg, 90u8)?
+    let dj = decode_image(j.view_of(), .Jpeg)?
+    for i in 0..(33u64 * 21u64) { assert dj.image.pixels[i * 4u64 + 3u64] == 255u8 }
+}
+
+test "gif encoding is exact for small palettes and lossy for rich ones" {
+    let w = 25u32
+    let h = 19u32
+    let n = w.to_u64() * h.to_u64()
+    let few = make_image(w, h, 2u8)
+    let g = encode_image(image_of(w, h, few), .Gif, 90u8)?
+    assert g[0u64] == 'G' && g[1u64] == 'I' && g[2u64] == 'F'
+    let d = decode_image(g.view_of(), .Gif)?
+    assert d.channels == 4u8 && d.image.w == w && d.image.h == h
+    for i in 0..n {
+        let p = i * 4u64
+        let a = few[p + 3u64]
+        if a == 0u8 {
+            assert d.image.pixels[p + 3u64] == 0u8
+            assert d.image.pixels[p] == 17u8 && d.image.pixels[p + 1u64] == 34u8 && d.image.pixels[p + 2u64] == 51u8
+        } else {
+            assert d.image.pixels[p + 3u64] == 255u8
+            assert d.image.pixels[p] == few[p] && d.image.pixels[p + 1u64] == few[p + 1u64] && d.image.pixels[p + 2u64] == few[p + 2u64]
+        }
+    }
+
+    let rich = make_image(48u32, 36u32, 3u8)
+    let rn = 48u64 * 36u64
+    let rg = encode_image(image_of(48u32, 36u32, rich), .Gif, 90u8)?
+    let rd = decode_image(rg.view_of(), .Gif)?
+    assert rd.image.w == 48u32 && rd.image.h == 36u32
+    for i in 0..rn { assert rd.image.pixels[i * 4u64 + 3u64] == 255u8 }
+    let mae = mean_abs_error(rich.view_of(), rd.image.pixels.view_of(), rn)
+    assert mae < rn * 3u64 * 14u64
+}
+
+test "format signatures are checked before decoding" {
+    let px = make_image(16u32, 12u32, 3u8)
+    let png = encode_image(image_of(16u32, 12u32, px), .Png, 90u8)?
+    let jpg = encode_image(image_of(16u32, 12u32, px), .Jpeg, 90u8)?
+    let gif = encode_image(image_of(16u32, 12u32, px), .Gif, 90u8)?
+    let webp = encode_image(image_of(16u32, 12u32, px), .WebP, 90u8)?
+    let bmp = encode_image(image_of(16u32, 12u32, px), .Bmp, 90u8)?
+    let tif = encode_image(image_of(16u32, 12u32, px), .Tiff, 90u8)?
+    assert png[0u64] == 0x89u8 && png[1u64] == 'P'
+    assert jpg[0u64] == 0xffu8 && jpg[1u64] == 0xd8u8
+    assert gif[0u64] == 'G' && gif[1u64] == 'I' && gif[2u64] == 'F'
+    assert webp[0u64] == 'R' && webp[1u64] == 'I' && webp[2u64] == 'F' && webp[3u64] == 'F'
+    assert bmp[0u64] == 'B' && bmp[1u64] == 'M'
+    assert tif[0u64] == 'I' && tif[1u64] == 'I'
+
+    let all: Vec<(file_converter.Format, Vec<u8>)> = []
+    all.push((.Png, png))
+    all.push((.Jpeg, jpg))
+    all.push((.Gif, gif))
+    all.push((.WebP, webp))
+    all.push((.Bmp, bmp))
+    all.push((.Tiff, tif))
+    let fmts: Vec<file_converter.Format> = [.Png, .Jpeg, .Gif, .WebP, .Bmp, .Tiff]
+    for i in 0..all.len() {
+        let from = all[i].0
+        let bytes = all[i].1.clone()
+        let ok = decode_image(bytes.view_of(), from)?
+        assert ok.image.w == 16u32 && ok.image.h == 12u32
+        for j in 0..fmts.len() {
+            if fmts[j] == from { continue }
+            let rejected = try { let _ = decode_image(bytes.view_of(), fmts[j])?; false } catch { file_converter.ConvertError { .. } => true }
+            assert rejected
+        }
+    }
+}
+
+test "truncated and corrupted images fail cleanly for every format" {
+    let w = 24u32
+    let h = 18u32
+    let px = make_image(w, h, 0u8)
+    let fmts: Vec<file_converter.Format> = [.Png, .Jpeg, .Gif, .WebP, .Bmp, .Tiff]
+    // Deterministic seeded corruptions that still decode, per format above.
+    let expected_accepted: [u64; 6] = [0u64, 9, 0, 0, 0, 27]
+    for fi in 0..fmts.len() {
+        let fmt = fmts[fi]
+        let bytes = encode_image(image_of(w, h, px), fmt, 90u8)?
+        let len = bytes.len()
+        // Truncations at representative lengths must all be rejected cleanly.
+        let cuts: Vec<u64> = [0u64, 1, 2, 3, 7, 12, 20, len / 4u64, len / 2u64, (len * 3u64) / 4u64, len - 3u64, len - 1u64]
+        for ci in 0..cuts.len() {
+            let cut = std.num.min<u64>(cuts[ci], len)
+            if cut >= len { continue }
+            let rejected = try { let _ = decode_image(bytes.view_of()[0..cut], fmt)?; false } catch { file_converter.ConvertError { .. } => true }
+            assert rejected
+        }
+        // Random single-byte corruptions may still decode, but they never trap or hang.
+        let state: u64 = 0x243f_6a88_85a3_08d3u64 ^ len
+        let accepted: u64 = 0u64
+        let m = bytes.clone()
+        for _ in 0..40u64 {
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let pos = (state >> 20u64) % len
+            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let xor = ((state >> 33u64).to_u8() | 1u8)
+            m[pos] = m[pos] ^ xor
+            let ok = try { let _ = decode_image(m.view_of(), fmt)?; true } catch { file_converter.ConvertError { .. } => false }
+            if ok { accepted += 1u64 }
+        }
+        assert accepted == expected_accepted[fi]
+    }
+    // Empty and random garbage buffers fail for every decoder without trapping.
+    let garbage: Vec<u8> = [0xdeu8, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b]
+    for fi in 0..fmts.len() {
+        for cut in [0u64, 4, 8, 16] {
+            let rejected = try { let _ = decode_image(garbage.view_of()[0..cut], fmts[fi])?; false } catch { file_converter.ConvertError { .. } => true }
+            assert rejected
+        }
+    }
+}
+
+test "convert_image writes files and reports failures" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("img_conv")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let w = 18u32
+        let h = 11u32
+        let px = make_image(w, h, 0u8)
+        let png = encode_image(image_of(w, h, px), .Png, 90u8)?
+        let input: str = td.join("in.png")?
+        let output: str = td.join("out.bmp")?
+        let _ = std.sys.Fs.write_atomic(input, png.view_of())?
+        convert_image(input, output, .Png, .Bmp, .None, true)?
+        let written = std.sys.Fs.read_regular_bounded(output, 16_777_216u64)?
+        let loaded = decode_image(written.view_of(), .Bmp)?
+        assert loaded.image.w == w && loaded.image.h == h
+        for i in 0..px.len() { assert loaded.image.pixels[i] == px[i] }
+
+        // JPEG quality defaults to 90 and is clamped to 100.
+        let o90: str = td.join("q90.jpg")?
+        let o100: str = td.join("q100.jpg")?
+        let o200: str = td.join("q200.jpg")?
+        convert_image(input, o90, .Png, .Jpeg, .None, false)?
+        convert_image(input, o100, .Png, .Jpeg, .Some(100u8), false)?
+        convert_image(input, o200, .Png, .Jpeg, .Some(200u8), false)?
+        let b90 = std.sys.Fs.read_regular_bounded(o90, 16_777_216u64)?
+        let b100 = std.sys.Fs.read_regular_bounded(o100, 16_777_216u64)?
+        let b200 = std.sys.Fs.read_regular_bounded(o200, 16_777_216u64)?
+        assert b90.len() < b100.len()
+        assert b100.len() == b200.len()
+        let v100 = b100.view_of()
+        let v200 = b200.view_of()
+        for i in 0..v100.len() { assert v100[i] == v200[i] }
+
+        // Missing input and mismatched content produce ConvertError messages.
+        let absent: str = td.join("absent.png")?
+        let missing = try { convert_image(absent, output, .Png, .Bmp, .None, false)?; "" } catch { file_converter.ConvertError { message } => message }
+        assert missing.starts_with("Failed to read file")
+        let bad_in: str = td.join("bad.png")?
+        let _ = std.sys.Fs.write_atomic(bad_in, b"not an image at all")?
+        let bad = try { convert_image(bad_in, output, .Png, .Bmp, .None, false)?; "" } catch { file_converter.ConvertError { message } => message }
+        assert bad.starts_with("Failed to open image")
+        let wrong = try { convert_image(input, output, .Jpeg, .Bmp, .None, false)?; "" } catch { file_converter.ConvertError { message } => message }
+        assert wrong.starts_with("Failed to open image")
+    }
+}

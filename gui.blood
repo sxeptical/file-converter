@@ -1,0 +1,502 @@
+namespace file_converter.gui
+
+/// Extensions offered by the open dialog, as the original's "All Supported" filter.
+pub const INPUT_EXTENSIONS: [str; 27] = [
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif", "wav", "mp3",
+    "flac", "ogg", "aiff", "aif", "md", "html", "htm", "txt", "pdf", "csv", "json",
+    "tsv", "mp4", "mkv", "webm", "mov", "avi",
+]
+
+/// Messages handled by the window.
+pub enum Msg {
+    InputChanged { value: str }
+    OutputChanged { value: str }
+    BrowseInput
+    BrowseOutput
+    ToggleFormatMenu
+    PickFormat { index: u64 }
+    QualityChanged { value: f32 }
+    CrfChanged { value: f32 }
+    ConvertClicked
+    PollResult
+    OpenAbout
+    CloseAbout
+}
+
+/// One conversion to run off the UI thread.
+pub struct ConvertJob {
+    pub input: str
+    pub output: str
+    pub from: file_converter.Format
+    pub to: file_converter.Format
+    pub quality: Option<u8> = .None
+    pub crf: Option<u32> = .None
+}
+
+/// The outcome a conversion worker leaves in the result slot.
+pub struct ConvertOutcome {
+    pub ok: bool
+    pub output: str
+    pub error: str
+}
+
+/// Window state, mirroring the original app's fields.
+pub struct State {
+    pub input_path: str = ""
+    pub detected_format: Option<file_converter.Format> = .None
+    pub output_path: str = ""
+    pub selected_output: Option<file_converter.Format> = .None
+    pub valid_outputs: Vec<file_converter.Format> = []
+    pub quality: u64 = 90u64
+    pub crf: u64 = 23u64
+    pub status: str = ""
+    pub converting: bool = false
+    pub show_about: bool = false
+    pub format_open: bool = false
+    pub job: Option<ConvertJob> = .None
+}
+
+/// Whether the Convert button is enabled; the original's `can_convert`.
+pub fn can_convert(s: State) -> bool {
+    !s.input_path.is_empty()
+        && !s.output_path.is_empty()
+        && s.detected_format.is_some()
+        && s.selected_output.is_some()
+        && !s.converting
+}
+
+fn detected_text(fmt: file_converter.Format) -> str {
+    "Detected: ${fmt.label()} (${fmt.category().label()})"
+}
+
+/// Applies a successful detection: valid outputs, auto-selection, extension
+/// update and the status line, exactly as the original does.
+pub fn apply_detected(mut s: State, fmt: file_converter.Format) {
+    s.detected_format = .Some(fmt)
+    s.valid_outputs = file_converter.valid_output_formats(fmt)
+    let keep = match s.selected_output {
+        .Some(sel) => s.valid_outputs.contains(sel)
+        .None => false
+    }
+    if !keep {
+        s.selected_output = if s.valid_outputs.is_empty() {
+            .None
+        } else {
+            .Some(s.valid_outputs[0])
+        }
+    }
+    update_output_extension(mut s)
+    s.status = detected_text(fmt)
+}
+
+/// Applies a failed detection, clearing format state as the original does.
+pub fn apply_detect_failed(mut s: State, message: str) {
+    s.detected_format = .None
+    s.valid_outputs.clear()
+    s.selected_output = .None
+    s.status = "Could not detect format: ${message}"
+}
+
+/// Detects the input format from `input_path` (extension, then file header).
+pub fn detect_input(mut s: State) needs { std.sys.Fs } {
+    try {
+        let fmt = file_converter.detect_format(s.input_path)?
+        apply_detected(mut s, fmt)
+    } catch {
+        file_converter.ConvertError { message } => apply_detect_failed(mut s, message)
+    }
+}
+
+/// Sets the input path and detects its format.
+pub fn apply_input_path(mut s: State, move path: str) needs { std.sys.Fs } {
+    s.input_path = path
+    detect_input(mut s)
+}
+
+/// Sets the input path from typing. Improvement over the original (which only
+/// detects on Browse): a typed path whose extension names a known format
+/// detects immediately, string-only, with no file access. Paths without a
+/// known extension keep the original behaviour until Browse is used.
+pub fn apply_typed_input(mut s: State, move path: str) {
+    s.input_path = path.clone()
+    if file_converter.path_extension(path) is .Some(ext) {
+        if file_converter.format_from_extension(ext) is .Some(fmt) {
+            apply_detected(mut s, fmt)
+        }
+    }
+}
+
+/// Replaces the output path's extension with the selected format's, as the
+/// original's `update_output_path_extension` does.
+pub fn update_output_extension(mut s: State) {
+    if s.output_path.is_empty() {
+        return
+    }
+    let .Some(fmt) = s.selected_output else {
+        return
+    }
+    let path = s.output_path
+    let slash: u64 = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            slash = i + 1u64
+        }
+    }
+    let stem_end: u64 = path.len()
+    for i in slash..path.len() {
+        if path.byte(i) == '.' && i > slash {
+            stem_end = i
+        }
+    }
+    s.output_path = "${path[0..stem_end]}.${fmt.extension()}"
+}
+
+/// Selects an output format and updates the output extension.
+pub fn select_output(mut s: State, fmt: file_converter.Format) {
+    s.selected_output = .Some(fmt)
+    update_output_extension(mut s)
+}
+
+/// Sets the output path from the save dialog, adopting the format its
+/// extension names when that format is a valid output (the original's rule).
+pub fn apply_output_path(mut s: State, move path: str) {
+    s.output_path = path.clone()
+    if file_converter.path_extension(path) is .Some(ext) {
+        if file_converter.format_from_extension(ext) is .Some(fmt) {
+            if s.valid_outputs.contains(fmt) {
+                s.selected_output = .Some(fmt)
+            }
+        }
+    }
+}
+
+/// Builds the job for the current state, or none when conversion cannot start.
+pub fn make_job(s: State) -> Option<ConvertJob> {
+    if !can_convert(s) {
+        return .None
+    }
+    let .Some(from) = s.detected_format else {
+        return .None
+    }
+    let .Some(to) = s.selected_output else {
+        return .None
+    }
+    .Some(ConvertJob {
+        input: s.input_path.clone()
+        output: s.output_path.clone()
+        from
+        to
+        quality: if from.category() is .Image { .Some(s.quality.to_u8()) } else { .None }
+        crf: if from.category() is .Video { .Some(s.crf.to_u32()) } else { .None }
+    })
+}
+
+/// Starts a conversion in state only: marks converting and queues the job.
+/// The caller runs `start_pending_job` to launch it off the UI thread.
+pub fn begin_conversion(mut s: State) -> bool {
+    let .Some(job) = make_job(s) else {
+        return false
+    }
+    s.job = .Some(move job)
+    s.converting = true
+    s.status = "Converting..."
+    true
+}
+
+/// Applies a finished conversion outcome to the status line.
+pub fn apply_outcome(mut s: State, outcome: ConvertOutcome) {
+    s.converting = false
+    if outcome.ok {
+        s.status = "Conversion complete: ${outcome.output}"
+    } else {
+        s.status = "Error: ${outcome.error}"
+    }
+}
+
+/// Polls the worker's result slot. Returns true when a result was applied.
+pub fn poll_slot(mut s: State, slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) -> bool {
+    let taken: Option<ConvertOutcome> = std.sync.Shared.with_mutex(slot, |mut st: Option<ConvertOutcome>| -> Option<ConvertOutcome> {
+        let r = st
+        st = .None
+        r
+    })
+    let .Some(outcome) = taken else {
+        return false
+    }
+    apply_outcome(mut s, outcome)
+    true
+}
+
+/// Empties the result slot before a new conversion starts.
+pub fn clear_slot(slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) {
+    std.sync.Shared.with_mutex(slot, |mut st: Option<ConvertOutcome>| {
+        st = .None
+    })
+}
+
+/// Takes the queued conversion job out of the state, if any.
+pub fn take_pending_job(mut s: State) -> Option<ConvertJob> {
+    std.mem.take(mut s.job)
+}
+
+fn run_job_worker(job: ConvertJob, slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let outcome: ConvertOutcome = try {
+        file_converter.convert(job.input, job.output, job.from, job.to, file_converter.ConvertOptions { quality: job.quality, crf: job.crf })?
+        ConvertOutcome { ok: true, output: job.output.clone(), error: "" }
+    } catch {
+        file_converter.ConvertError { message } => ConvertOutcome { ok: false, output: "", error: message }
+    }
+    std.sync.Shared.with_mutex(slot, |mut st: Option<ConvertOutcome>| {
+        st = .Some(outcome)
+    })
+}
+
+/// Runs one job and leaves the outcome in the slot.
+pub fn spawn_job(job: ConvertJob, slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    run_job_worker(job, slot)
+}
+
+/// Worker loop: takes jobs from the channel until it closes, running each
+/// and leaving its outcome in the slot. Runs as the single `fork` body for
+/// the life of the window.
+pub fn job_loop(ch: std.sync.Channel<ConvertJob>, move slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    loop {
+        let job: ConvertJob = try {
+            ch.recv()?
+        } catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        run_job_worker(job, slot)
+    }
+    std.sync.Shared.release_mutex(move slot)
+}
+
+/// Status line colour: blue while converting, red for errors, green otherwise.
+pub fn status_color(s: State) -> ui.Color {
+    if s.converting {
+        ui.Color.srgb(100u8, 160u8, 255u8, 1.0)
+    } else if s.status.starts_with("Error") {
+        ui.Color.srgb(220u8, 80u8, 80u8, 1.0)
+    } else {
+        ui.Color.srgb(60u8, 180u8, 80u8, 1.0)
+    }
+}
+
+fn format_labels(s: State) -> Vec<str> {
+    let labels: Vec<str> = []
+    for fmt in s.valid_outputs {
+        labels.push(fmt.label())
+    }
+    labels
+}
+
+fn selected_index(s: State) -> Option<u64> {
+    let .Some(sel) = s.selected_output else {
+        return .None
+    }
+    for i in 0..s.valid_outputs.len() {
+        if s.valid_outputs[i] == sel {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Draws the whole window content.
+pub fn draw_state(s: State, mut v: ui.View<Msg>) {
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    v.stack("root", ui.Box.fill(), |mut v| {
+    v.col("main", ui.Box { h: .Fill, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets.all(16.0) }) }) { mut v =>
+        v.row("header", ui.Box { align: .Center }) { mut v =>
+            v.text("title", "File Converter", heading_st)
+            v.space()
+            ui.kit.button(mut v, "about_btn", "About", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .OpenAbout)
+        }
+        ui.kit.divider_h(mut v, "head_sep", .Dark)
+        v.col("body", ui.Box { gap: 8.0 }) { mut v =>
+            v.row("input_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("input_label", "Input:", label_st)
+                v.field("input_field", "Select a file...", s.input_path, ui.FieldSpec { w: .Fixed(420.0) }, |move val| Msg.InputChanged { value: move val })
+                v.button("browse_input", "Browse...", .BrowseInput)
+            }
+            if s.detected_format is .Some(fmt) {
+                v.text("detected", detected_text(fmt), label_st)
+            }
+            v.row("output_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("output_label", "Output:", label_st)
+                v.field("output_field", "Select output path...", s.output_path, ui.FieldSpec { w: .Fixed(420.0) }, |move val| Msg.OutputChanged { value: move val })
+                v.button("browse_output", "Save As...", .BrowseOutput)
+            }
+            if !s.valid_outputs.is_empty() {
+                v.row("format_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("format_label", "Output format:", label_st)
+                    v.col("format_box", ui.Box { w: .Fixed(220.0) }) { mut v =>
+                        ui.kit.select(mut v, "format_select", "", format_labels(s), selected_index(s), s.format_open, .Dark, .ToggleFormatMenu, |i| Msg.PickFormat { index: i })
+                    }
+                }
+            }
+            if s.detected_format is .Some(fmt) {
+                match fmt.category() {
+                    .Image => v.row("options_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("quality_label", "Quality: ${s.quality}", label_st)
+                        ui.kit.slider(mut v, "quality_slider", "JPEG quality", s.quality.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: 220.0 }, .Dark, |val| Msg.QualityChanged { value: val })
+                    }
+                    .Video => v.row("options_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("crf_label", "CRF: ${s.crf}", label_st)
+                        ui.kit.slider(mut v, "crf_slider", "lower = better quality", s.crf.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 51.0, step: 1.0, width: 220.0 }, .Dark, |val| Msg.CrfChanged { value: val })
+                    }
+                    .Audio => v.text("options_row", "Audio output: WAV (decode only)", label_st)
+                    .Document => v.text("options_row", "Document conversion (text-based)", label_st)
+                }
+            }
+            v.row("convert_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "convert_btn", "Convert", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: !can_convert(s) }, .Dark, .ConvertClicked)
+                if s.converting {
+                    ui.kit.spinner(mut v, "spinner", 18.0, ui.Color.srgb(100u8, 160u8, 255u8, 1.0))
+                    v.text("converting_label", "Converting...", label_st)
+                }
+            }
+            ui.kit.divider_h(mut v, "status_sep", .Dark)
+            if !s.status.is_empty() {
+                let st = v.style(ui.Style { color: .Some(status_color(s)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+                v.text_box("status", s.status, .Fill, .Hug, st)
+            }
+        }
+    }
+        ui.kit.dialog(mut v, "about_dialog", s.show_about, "About File Converter", .Dark, .CloseAbout) { mut v =>
+            v.text("about_title", "File Converter v0.2.0", v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }))
+            ui.kit.divider_h(mut v, "about_sep1", .Dark)
+            v.text("about_desc", "A local file converter for images, audio, documents, and video.", label_st)
+            v.text("about_conversions", "Supported conversions:", label_st)
+            let strong = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_BOLD) })
+            v.text("about_image_h", "Image:", strong)
+            v.text("about_image", "  Blood image library — PNG, JPEG, WEBP, BMP, GIF, TIFF", label_st)
+            v.text("about_audio_h", "Audio:", strong)
+            v.text("about_audio", "  Blood audio decoders — decode any to WAV", label_st)
+            v.text("about_doc_h", "Document:", strong)
+            v.text("about_doc", "  Pure Blood — Markdown, HTML, Text, PDF, CSV, JSON, TSV", label_st)
+            v.text("about_video_h", "Video:", strong)
+            v.text("about_video", "  Requires ffmpeg — MP4, MKV, WebM, MOV, AVI", label_st)
+            ui.kit.divider_h(mut v, "about_sep2", .Dark)
+            v.text("about_local", "All conversions run locally. No data leaves your machine.", label_st)
+            ui.kit.button(mut v, "about_close", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .CloseAbout)
+        }
+    })
+}
+
+fn clamp_u64(value: f32, max: u64) -> u64 {
+    let n = ui.kit.slider_clamp(value, ui.kit.SliderSpec { min: 0.0, max: max.to_f32(), step: 1.0 })
+    let snapped = ui.kit.slider_snap(n, ui.kit.SliderSpec { min: 0.0, max: max.to_f32(), step: 1.0 })
+    snapped.to_u64()
+}
+
+/// Handles one message. Dialogs and detection run here; the conversion
+/// itself is queued by `begin_conversion` and launched by the caller.
+pub fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host } {
+    match move msg {
+        .InputChanged { value } => apply_typed_input(mut s, value)
+        .OutputChanged { value } => s.output_path = move value
+        .BrowseInput => {
+            let exts: Vec<str> = []
+            for ext in INPUT_EXTENSIONS {
+                exts.push(ext.clone())
+            }
+            try {
+                let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: move exts })?
+                if picked is .Some(paths) {
+                    if !paths.is_empty() {
+                        apply_input_path(mut s, paths[0].clone())
+                    }
+                }
+            } catch {
+                ui.desktop.Error.Unsupported => s.status = "Error: could not open the file dialog"
+                ui.desktop.Error.Failed { message } => s.status = "Error: ${message}"
+                ui.desktop.Error.InvalidInput { message } => s.status = "Error: ${message}"
+                ui.desktop.Error.InvalidUrl { message } => s.status = "Error: ${message}"
+            }
+        }
+        .BrowseOutput => {
+            let exts: Vec<str> = []
+            for fmt in s.valid_outputs {
+                exts.push(fmt.extension())
+            }
+            try {
+                let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save As"), allowed_extensions: move exts })?
+                if picked is .Some(path) {
+                    apply_output_path(mut s, move path)
+                }
+            } catch {
+                ui.desktop.Error.Unsupported => s.status = "Error: could not open the save dialog"
+                ui.desktop.Error.Failed { message } => s.status = "Error: ${message}"
+                ui.desktop.Error.InvalidInput { message } => s.status = "Error: ${message}"
+                ui.desktop.Error.InvalidUrl { message } => s.status = "Error: ${message}"
+            }
+        }
+        .ToggleFormatMenu => s.format_open = !s.format_open
+        .PickFormat { index } => {
+            s.format_open = false
+            if index < s.valid_outputs.len() {
+                let fmt = s.valid_outputs[index]
+                select_output(mut s, fmt)
+            }
+        }
+        .QualityChanged { value } => s.quality = clamp_u64(value, 100u64)
+        .CrfChanged { value } => s.crf = clamp_u64(value, 51u64)
+        .ConvertClicked => {
+            let _ = begin_conversion(mut s)
+        }
+        .PollResult => {}
+        .OpenAbout => s.show_about = true
+        .CloseAbout => s.show_about = false
+    }
+}
+
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "File Converter", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 720.0, h: 520.0 }
+            min: .Some(ui.app.Size { w: 500.0, h: 400.0 })
+        }
+    })
+    if s.converting {
+        sh.every("poll", std.time.millis(100), .PollResult)
+    }
+}
+
+/// Opens the File Converter window and runs it until closed.
+pub fn run_gui() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let s = State {}
+        let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
+            std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
+        let ch: std.sync.Channel<ConvertJob> = std.sync.Channel.new<ConvertJob>(4u64)
+        let sink = ch.sink()
+        let worker = fork {
+            job_loop(ch, slot.share())
+        }
+        while r.next(
+            mut s,
+            shell,
+            { _w, st, mut v => draw_state(st, mut v) },
+            { mut st, move m, mut c => update(mut st, move m, mut c) },
+        ) {
+            if s.job is .Some(_) {
+                clear_slot(slot)
+                let .Some(job) = take_pending_job(mut s) else {
+                    continue
+                }
+                let _sent = sink.send(move job)
+            }
+            poll_slot(mut s, slot)
+        }
+        sink.close()
+        let _joined = std.tasks.Task.join(move worker)
+        std.sync.Channel.release(move ch)
+        std.sync.Shared.release_mutex(move slot)
+        sink.release()
+        0u8
+    }
+}

@@ -1,0 +1,98 @@
+namespace file_converter.audio
+
+priv fn build_wav_header(
+    rate: u32,
+    channels: u32,
+    sample_count: u64,
+) -> Vec<u8> fails { file_converter.ConvertError } {
+    if channels == 0u32 || channels > 65535u32 {
+        fail file_converter.convert_error("Failed to create WAV file: invalid channel count")
+    }
+    if sample_count > file_converter.MAX_AUDIO_SAMPLES {
+        fail file_converter.convert_error("decoded audio exceeds the sample limit")
+    }
+    let data_bytes: u64 = sample_count * 2u64
+    if data_bytes > 0xffff_ffffu64 {
+        fail file_converter.convert_error("WAV output exceeds the 4 GiB RIFF limit")
+    }
+    // The original's writer wraps the byte rate here; keep that for extreme sample rates.
+    let byte_rate: u32 = rate.wrapping_mul(channels).wrapping_mul(2u32)
+    let block_align: u16 = if rate == 0u32 {
+        (channels * 2u32).to_u16()
+    } else {
+        (byte_rate / rate).to_u16()
+    }
+    let header_len: u64 = if channels <= 2u32 { 44u64 } else { 68u64 }
+    let riff_size: u64 = header_len - 8u64 + data_bytes
+    if riff_size > 0xffff_ffffu64 {
+        fail file_converter.convert_error("WAV output exceeds the 4 GiB RIFF limit")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(header_len)
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(riff_size.to_u32())
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    if channels <= 2u32 {
+        out.push_u32_le(16u32)
+        out.push_u16_le(1u16)
+    } else {
+        out.push_u32_le(40u32)
+        out.push_u16_le(0xfffeu16)
+    }
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(16u16)
+    if channels > 2u32 {
+        out.push_u16_le(22u16)
+        out.push_u16_le(16u16)
+        let mask: u32 = if channels >= 18u32 { 0x3fffu32 } else { (1u32 << channels) - 1u32 }
+        out.push_u32_le(mask)
+        out.push_bytes(b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71")
+    }
+    out.push_bytes(b"data")
+    out.push_u32_le(data_bytes.to_u32())
+    out
+}
+
+/// Creates or truncates `output` like Rust's File::create and streams a 16-bit PCM WAV into it.
+pub fn wav_write_file(
+    output: str,
+    audio: file_converter.Audio,
+) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    let header = build_wav_header(audio.rate, audio.channels, audio.samples.len())?
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(output, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail file_converter.convert_error(
+            "Failed to create WAV file: ${output}: ${kind}",
+        )
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, header.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail file_converter.convert_error(
+            "Failed to create WAV file: ${output}: ${kind}",
+        )
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let count = audio.samples.len()
+    let at: u64 = 0u64
+    while at < count {
+        let end: u64 = if count - at > 32768u64 { at + 32768u64 } else { count }
+        while at < end {
+            buf.push_u16_le(sample_to_i16(audio.samples[at]).to_u16())
+            at += 1u64
+        }
+        try {
+            std.sys.Fs.write_all(fd, buf.view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => fail file_converter.convert_error(
+                "Failed to write audio sample: ${kind}",
+            )
+        }
+        buf.clear()
+    }
+}

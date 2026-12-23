@@ -1,0 +1,8 @@
+namespace file_converter.doc
+
+test "characters the PDF font lacks show as question marks" {
+    let out = std.bytes.Bytes.new()
+    // "a", a Chinese character, a zero-width space and "b".
+    winansi_hex(mut out, b"a\xe4\xb8\xad\xe2\x80\x8bb")
+    assert (out.to_str()?) == "613F62"
+}

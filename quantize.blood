@@ -1,0 +1,339 @@
+namespace file_converter.quantize
+
+/// An indexed image ready for GIF output: `palette` holds RGB triples, `indices` one byte per
+/// pixel, and `transparent` the palette index that marks fully transparent pixels.
+pub struct Quantized {
+    pub palette: Vec<u8>
+    pub indices: Vec<u8>
+    pub transparent: Option<u8>
+}
+
+@derive(Copy)
+priv struct Bin {
+    idx: u32
+    r: u8
+    g: u8
+    b: u8
+    count: u64
+    sr: u64
+    sg: u64
+    sb: u64
+}
+
+@derive(Copy)
+priv struct Box {
+    start: u64
+    end: u64
+}
+
+/// 1024-slot open-addressing table for up to 256 distinct colors. `keys[slot]` stores rgb+1
+/// (0 marks empty); `vals[slot]` stores palette index+1.
+@overflow(wrap)
+priv fn hash_slot(key: u32) -> u64 {
+    ((key * 0x9e37_79b1u32) >> 22u32).to_u64()
+}
+
+priv fn table_clear(mut keys: [u32], mut vals: [u16]) {
+    for i in 0..1024u64 {
+        keys[i] = 0u32
+        vals[i] = 0u16
+    }
+}
+
+priv fn table_find(keys: [u32], key: u32) -> u64 {
+    let slot = hash_slot(key)
+    let want = key + 1u32
+    while true {
+        let k = keys[slot]
+        if k == 0u32 { return 1024u64 }
+        if k == want { return slot }
+        slot = (slot + 1u64) & 1023u64
+    }
+    1024u64
+}
+
+priv fn table_insert(mut keys: [u32], mut vals: [u16], key: u32, value: u16) -> u64 {
+    let slot = hash_slot(key)
+    let want = key + 1u32
+    while true {
+        let k = keys[slot]
+        if k == 0u32 || k == want {
+            keys[slot] = want
+            vals[slot] = value
+            return slot
+        }
+        slot = (slot + 1u64) & 1023u64
+    }
+    slot
+}
+
+/// Builds a palette and per-pixel indices. Opaque colors are kept exact when at most 256 fit
+/// (255 plus a transparent entry); otherwise a 5-bit-per-channel histogram is split by median cut
+/// into up to 256 (or 255 with transparency) boxes. Alpha is thresholded: 0 is transparent, any
+/// nonzero alpha is opaque. All transparent pixels share one palette entry holding the first
+/// transparent pixel's RGB.
+pub fn quantize(pixels: [u8], n: u64) -> Quantized fails { file_converter.ConvertError } {
+    if n > pixels.len() / 4u64 { fail file_converter.convert_error("image buffer is smaller than its dimensions") }
+    let keys_buf = std.buf.filled<u32>(1024u64, 0u32)
+    let vals_buf = std.buf.filled<u16>(1024u64, 0u16)
+    let keys = keys_buf.slice_mut(0u64, 1024u64)
+    let vals = vals_buf.slice_mut(0u64, 1024u64)
+
+    // The first fully transparent pixel fixes the hidden RGB shared by the GIF's transparent
+    // entry. Find it before counting colors so a late transparent pixel is never missed.
+    let trans: Option<u32> = .None
+    for i in 0..n {
+        let p = i * 4u64
+        if pixels[p + 3u64] == 0u8 {
+            trans = .Some((pixels[p].to_u32() << 16u32) | (pixels[p + 1u64].to_u32() << 8u32) | pixels[p + 2u64].to_u32())
+            break
+        }
+    }
+    let distinct: u64 = 0u64
+    let overflow_colors = for i in 0..n {
+        let p = i * 4u64
+        if pixels[p + 3u64] == 0u8 { continue }
+        let key = (pixels[p].to_u32() << 16u32) | (pixels[p + 1u64].to_u32() << 8u32) | pixels[p + 2u64].to_u32()
+        if table_find(keys, key) < 1024u64 { continue }
+        if distinct >= 256u64 { break true }
+        let _ = table_insert(mut keys, mut vals, key, (distinct + 1u64).to_u16())
+        distinct += 1u64
+    } else {
+        false
+    }
+
+    if !overflow_colors && !(trans is .Some(_) && distinct >= 256u64) {
+        return quantize_exact(pixels, n, mut keys, mut vals, distinct, trans)?
+    }
+    quantize_median_cut(pixels, n, trans)
+}
+
+priv fn quantize_exact(
+    pixels: [u8],
+    n: u64,
+    mut keys: [u32],
+    mut vals: [u16],
+    distinct: u64,
+    trans: Option<u32>,
+) -> Quantized fails { file_converter.ConvertError } {
+    let colors: Vec<u32> = Vec.with_capacity<u32>(distinct)
+    for slot in 0..1024u64 {
+        if keys[slot] != 0u32 { colors.push(keys[slot] - 1u32) }
+    }
+    colors.sort()
+    table_clear(mut keys, mut vals)
+    let palette: Vec<u8> = Vec.with_capacity_u8((distinct + 1u64) * 3u64)
+    for i in 0..colors.len() {
+        let c = colors[i]
+        let _ = table_insert(mut keys, mut vals, c, (i + 1u64).to_u16())
+        palette.push(((c >> 16u32) & 0xffu32).to_u8())
+        palette.push(((c >> 8u32) & 0xffu32).to_u8())
+        palette.push((c & 0xffu32).to_u8())
+    }
+    let transparent: Option<u8> = .None
+    if trans is .Some(tc) {
+        let idx = colors.len().to_u8()
+        transparent = .Some(idx)
+        palette.push(((tc >> 16u32) & 0xffu32).to_u8())
+        palette.push(((tc >> 8u32) & 0xffu32).to_u8())
+        palette.push((tc & 0xffu32).to_u8())
+    }
+    let indices: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0..n {
+        let p = i * 4u64
+        let a = pixels[p + 3u64]
+        if a == 0u8 {
+            indices.push(transparent ?? 0u8)
+            continue
+        }
+        let key = (pixels[p].to_u32() << 16u32) | (pixels[p + 1u64].to_u32() << 8u32) | pixels[p + 2u64].to_u32()
+        let slot = table_find(keys, key)
+        if slot >= 1024u64 { fail file_converter.convert_error("internal quantizer lookup failed") }
+        indices.push((vals[slot].to_u64() - 1u64).to_u8())
+    }
+    Quantized { palette, indices, transparent }
+}
+
+priv fn palette_add(mut palette: Vec<u8>, r: u64, g: u64, b: u64) {
+    palette.push(r.to_u8())
+    palette.push(g.to_u8())
+    palette.push(b.to_u8())
+}
+
+priv fn quantize_median_cut(pixels: [u8], n: u64, trans: Option<u32>) -> Quantized {
+    let max_colors: u64 = if trans is .Some(_) { 255u64 } else { 256u64 }
+    let counts_buf = std.buf.filled<u32>(32768u64, 0u32)
+    let sr_buf = std.buf.filled<u64>(32768u64, 0u64)
+    let sg_buf = std.buf.filled<u64>(32768u64, 0u64)
+    let sb_buf = std.buf.filled<u64>(32768u64, 0u64)
+    let counts = counts_buf.slice_mut(0u64, 32768u64)
+    let sums_r = sr_buf.slice_mut(0u64, 32768u64)
+    let sums_g = sg_buf.slice_mut(0u64, 32768u64)
+    let sums_b = sb_buf.slice_mut(0u64, 32768u64)
+
+    for i in 0..n {
+        let p = i * 4u64
+        if pixels[p + 3u64] == 0u8 { continue }
+        let r = pixels[p].to_u64()
+        let g = pixels[p + 1u64].to_u64()
+        let b = pixels[p + 2u64].to_u64()
+        let bin = ((r >> 3u64) << 10u64) | ((g >> 3u64) << 5u64) | (b >> 3u64)
+        counts[bin] += 1u32
+        sums_r[bin] += r
+        sums_g[bin] += g
+        sums_b[bin] += b
+    }
+
+    let bins: Vec<Bin> = Vec.with_capacity(32768u64)
+    for i in 0..32768u64 {
+        let c = counts[i]
+        if c == 0u32 { continue }
+        bins.push(Bin {
+            idx: i.to_u32(),
+            r: ((i >> 10u64) & 31u64).to_u8(),
+            g: ((i >> 5u64) & 31u64).to_u8(),
+            b: (i & 31u64).to_u8(),
+            count: c.to_u64(),
+            sr: sums_r[i],
+            sg: sums_g[i],
+            sb: sums_b[i],
+        })
+    }
+    let bin_count = bins.len()
+    let boxes: Vec<Box> = []
+    if bin_count > 0u64 { boxes.push(Box { start: 0u64, end: bin_count }) }
+
+    let guard: u64 = 0u64
+    while boxes.len() < max_colors && guard < 1024u64 {
+        guard += 1u64
+        // Pick the splittable box with the largest extent * pixel count.
+        let best_i: i64 = -1i64
+        let best_score: u64 = 0u64
+        let best_axis: u32 = 0u32
+        for bi in 0..boxes.len() {
+            let bx = boxes[bi]
+            if bx.end - bx.start < 2u64 { continue }
+            let rmin: u64 = 31u64
+            let rmax: u64 = 0u64
+            let gmin: u64 = 31u64
+            let gmax: u64 = 0u64
+            let bmin: u64 = 31u64
+            let bmax: u64 = 0u64
+            let total: u64 = 0u64
+            for j in bx.start..bx.end {
+                let bin = bins[j]
+                let rv = bin.r.to_u64()
+                let gv = bin.g.to_u64()
+                let bv = bin.b.to_u64()
+                rmin = std.num.min<u64>(rmin, rv)
+                rmax = std.num.max<u64>(rmax, rv)
+                gmin = std.num.min<u64>(gmin, gv)
+                gmax = std.num.max<u64>(gmax, gv)
+                bmin = std.num.min<u64>(bmin, bv)
+                bmax = std.num.max<u64>(bmax, bv)
+                total += bin.count
+            }
+            let er = rmax - rmin
+            let eg = gmax - gmin
+            let eb = bmax - bmin
+            let axis: u32 = if er >= eg && er >= eb { 0u32 } else if eg >= eb { 1u32 } else { 2u32 }
+            let extent = std.num.max<u64>(er, std.num.max<u64>(eg, eb))
+            if extent == 0u64 { continue }
+            let score = extent * total
+            if best_i < 0i64 || score > best_score {
+                best_i = bi.to_i64()
+                best_score = score
+                best_axis = axis
+            }
+        }
+        if best_i < 0i64 { break }
+        let bi = best_i.to_u64()
+        let bx = boxes[bi]
+        if best_axis == 0u32 {
+            std.slice.sort_by(mut bins.slice_mut(bx.start, bx.end), { a, b => a.r.cmp(b.r) })
+        } else if best_axis == 1u32 {
+            std.slice.sort_by(mut bins.slice_mut(bx.start, bx.end), { a, b => a.g.cmp(b.g) })
+        } else {
+            std.slice.sort_by(mut bins.slice_mut(bx.start, bx.end), { a, b => a.b.cmp(b.b) })
+        }
+        let total: u64 = 0u64
+        for j in bx.start..bx.end { total += bins[j].count }
+        let half = total / 2u64
+        let acc: u64 = 0u64
+        let split = bx.end - 1u64
+        for j in bx.start..bx.end - 1u64 {
+            acc += bins[j].count
+            if acc >= half {
+                split = j + 1u64
+                break
+            }
+        }
+        boxes[bi] = Box { start: bx.start, end: split }
+        boxes.push(Box { start: split, end: bx.end })
+    }
+
+    let palette: Vec<u8> = Vec.with_capacity_u8(768u64)
+    for bi in 0..boxes.len() {
+        let bx = boxes[bi]
+        let total: u64 = 0u64
+        let sr: u64 = 0u64
+        let sg: u64 = 0u64
+        let sb: u64 = 0u64
+        for j in bx.start..bx.end {
+            let bin = bins[j]
+            total += bin.count
+            sr += bin.sr
+            sg += bin.sg
+            sb += bin.sb
+        }
+        if total == 0u64 { continue }
+        palette_add(mut palette, (sr + total / 2u64) / total, (sg + total / 2u64) / total, (sb + total / 2u64) / total)
+    }
+    let palette_n = palette.len() / 3u64
+
+    let lookup_buf = std.buf.filled<u8>(32768u64, 0u8)
+    let lookup = lookup_buf.slice_mut(0u64, 32768u64)
+    if palette_n > 0u64 {
+        for i in 0..32768u64 {
+            let c = counts[i]
+            if c == 0u32 { continue }
+            let cf = c.to_u64()
+            let mr = (sums_r[i] + cf / 2u64) / cf
+            let mg = (sums_g[i] + cf / 2u64) / cf
+            let mb = (sums_b[i] + cf / 2u64) / cf
+            let best: u64 = 0u64
+            let best_d: u64 = std.u64.MAX
+            for k in 0..palette_n {
+                let dr = mr.to_i64() - palette[k * 3u64].to_i64()
+                let dg = mg.to_i64() - palette[k * 3u64 + 1u64].to_i64()
+                let db = mb.to_i64() - palette[k * 3u64 + 2u64].to_i64()
+                let d = (dr * dr + dg * dg + db * db).to_u64()
+                if d < best_d {
+                    best_d = d
+                    best = k
+                }
+            }
+            lookup[i] = best.to_u8()
+        }
+    }
+
+    let transparent: Option<u8> = .None
+    if trans is .Some(tc) {
+        transparent = .Some(palette_n.to_u8())
+        palette_add(mut palette, (tc >> 16u32).to_u64(), ((tc >> 8u32) & 0xffu32).to_u64(), (tc & 0xffu32).to_u64())
+    }
+    let indices: Vec<u8> = Vec.with_capacity_u8(n)
+    for i in 0..n {
+        let p = i * 4u64
+        if pixels[p + 3u64] == 0u8 {
+            indices.push(transparent ?? 0u8)
+            continue
+        }
+        let r = pixels[p].to_u64()
+        let g = pixels[p + 1u64].to_u64()
+        let b = pixels[p + 2u64].to_u64()
+        let bin = ((r >> 3u64) << 10u64) | ((g >> 3u64) << 5u64) | (b >> 3u64)
+        indices.push(lookup[bin])
+    }
+    Quantized { palette, indices, transparent }
+}

@@ -1,0 +1,539 @@
+namespace file_converter.doc
+
+/// serde_json parse failure (message includes `at line L column C`).
+pub struct JsonError {
+    pub message: str,
+}
+
+/// A serde_json number: unsigned integer, negative integer, or finite f64.
+@derive(Copy)
+pub enum JsonNum {
+    Pos(u64)
+    Neg(i64)
+    Float(f64)
+}
+
+/// A JSON value. Objects keep unique keys sorted by key, like serde_json's BTreeMap.
+pub enum Json {
+    Null
+    Bool(bool)
+    Str(str)
+    Num(JsonNum)
+    Arr(Vec<Json>)
+    Obj(Vec<(str, Json)>)
+}
+
+@derive(Copy)
+struct Jp {
+    src: view str
+    at: u64
+    depth: u64
+}
+
+fn jp_err_at(src: str, at: u64, msg: str) -> JsonError {
+    let line: u64 = 1
+    let last_nl: u64 = 0
+    let lim: u64 = if at < src.len() { at } else { src.len() }
+    for i in 0..lim {
+        if src.byte(i) == '\n' {
+            line += 1
+            last_nl = i + 1
+        }
+    }
+    JsonError { message: "${msg} at line ${line} column ${at - last_nl}" }
+}
+
+fn jp_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn Jp.skip_ws(mut p: Jp) {
+    while p.at < p.src.len() {
+        let b = p.src.byte(p.at)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.at += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn Jp.expect_lit(mut p: Jp, lit: str) -> () fails { JsonError } {
+    if p.at + lit.len() > p.src.len() {
+        fail jp_err_at(p.src, p.src.len(), "EOF while parsing a value")
+    }
+    for k in 0..lit.len() {
+        if p.src.byte(p.at + k) != lit.byte(k) {
+            fail jp_err_at(p.src, p.at + k, "expected ident")
+        }
+    }
+    p.at += lit.len()
+}
+
+fn jp_hex_digit(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_u32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_u32() }
+    0xFFFF_FFFFu32
+}
+
+fn Jp.hex4(mut p: Jp) -> u32 fails { JsonError } {
+    if p.at + 4 > p.src.len() {
+        p.at = p.src.len()
+        fail jp_err_at(p.src, p.at, "EOF while parsing a string")
+    }
+    let v: u32 = 0
+    for k in 0..4u64 {
+        let d = jp_hex_digit(p.src.byte(p.at + k))
+        if d == 0xFFFF_FFFFu32 {
+            fail jp_err_at(p.src, p.at + k, "invalid escape")
+        }
+        v = (v << 4) | d
+    }
+    p.at += 4
+    v
+}
+
+fn Jp.parse_string(mut p: Jp) -> str fails { JsonError } {
+    p.at += 1 // opening quote
+    let out = std.bytes.Bytes.new()
+    let n = p.src.len()
+    loop {
+        if p.at >= n {
+            fail jp_err_at(p.src, p.at, "EOF while parsing a string")
+        }
+        let b = p.src.byte(p.at)
+        if b == '"' {
+            p.at += 1
+            break
+        }
+        if b == '\\' {
+            p.at += 1
+            if p.at >= n {
+                fail jp_err_at(p.src, p.at, "EOF while parsing a string")
+            }
+            let e = p.src.byte(p.at)
+            p.at += 1
+            if e == '"' {
+                out.push_byte('"')
+            } else if e == '\\' {
+                out.push_byte('\\')
+            } else if e == '/' {
+                out.push_byte('/')
+            } else if e == 'b' {
+                out.push_byte(0x08)
+            } else if e == 'f' {
+                out.push_byte(0x0C)
+            } else if e == 'n' {
+                out.push_byte('\n')
+            } else if e == 'r' {
+                out.push_byte('\r')
+            } else if e == 't' {
+                out.push_byte('\t')
+            } else if e == 'u' {
+                let hi = p.hex4()?
+                let cp: u32 = if hi >= 0xD800 && hi <= 0xDBFF {
+                    if p.at + 2 > n || p.src.byte(p.at) != '\\' || p.src.byte(p.at + 1) != 'u' {
+                        fail jp_err_at(p.src, p.at, "unexpected end of hex escape")
+                    }
+                    p.at += 2
+                    let lo = p.hex4()?
+                    if lo < 0xDC00 || lo > 0xDFFF {
+                        fail jp_err_at(p.src, p.at, "lone leading surrogate in hex escape")
+                    }
+                    0x10000u32 + ((hi - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                } else if hi >= 0xDC00 && hi <= 0xDFFF {
+                    fail jp_err_at(p.src, p.at, "lone leading surrogate in hex escape")
+                } else {
+                    hi
+                }
+                let _ = out.push_scalar(cp)
+            } else {
+                fail jp_err_at(p.src, p.at - 1, "invalid escape")
+            }
+        } else if b < 0x20 {
+            fail jp_err_at(p.src, p.at, "control character (\\u0000-\\u001F) found while parsing a string")
+        } else {
+            out.push_byte(b)
+            p.at += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn Jp.parse_number(mut p: Jp) -> JsonNum fails { JsonError } {
+    let start = p.at
+    let n = p.src.len()
+    let neg = false
+    if p.src.byte(p.at) == '-' {
+        neg = true
+        p.at += 1
+    }
+    if p.at >= n {
+        fail jp_err_at(p.src, p.at, "EOF while parsing a value")
+    }
+    let b0 = p.src.byte(p.at)
+    if b0 == '0' {
+        p.at += 1
+        if p.at < n && jp_is_digit(p.src.byte(p.at)) {
+            p.at += 1
+            fail jp_err_at(p.src, p.at, "invalid number")
+        }
+    } else if b0 >= '1' && b0 <= '9' {
+        p.at += 1
+        while p.at < n && jp_is_digit(p.src.byte(p.at)) { p.at += 1 }
+    } else {
+        fail jp_err_at(p.src, p.at, "invalid number")
+    }
+    let is_float = false
+    if p.at < n && p.src.byte(p.at) == '.' {
+        is_float = true
+        p.at += 1
+        if p.at >= n || !jp_is_digit(p.src.byte(p.at)) {
+            fail jp_err_at(p.src, p.at, "invalid number")
+        }
+        while p.at < n && jp_is_digit(p.src.byte(p.at)) { p.at += 1 }
+    }
+    if p.at < n && (p.src.byte(p.at) == 'e' || p.src.byte(p.at) == 'E') {
+        is_float = true
+        p.at += 1
+        if p.at < n && (p.src.byte(p.at) == '+' || p.src.byte(p.at) == '-') { p.at += 1 }
+        if p.at >= n || !jp_is_digit(p.src.byte(p.at)) {
+            fail jp_err_at(p.src, p.at, "invalid number")
+        }
+        while p.at < n && jp_is_digit(p.src.byte(p.at)) { p.at += 1 }
+    }
+    let tok = p.src[start..p.at]
+    if is_float {
+        let v = try {
+            std.num.parse_f64(tok)?
+        } catch {
+            std.Malformed { .. } => fail jp_err_at(p.src, p.at, "invalid number")
+        }
+        if !std.f64.is_finite(v) {
+            fail jp_err_at(p.src, p.at, "number out of range")
+        }
+        return .Float(v)
+    }
+    if neg && tok == "-0" {
+        return .Float(-0.0)
+    }
+    let ovf = false
+    let mag: u64 = 0
+    for k in (if neg { start + 1 } else { start })..p.at {
+        let d = (p.src.byte(k) - '0').to_u64()
+        if mag > (std.u64.MAX - d) / 10 {
+            ovf = true
+            break
+        }
+        mag = mag * 10 + d
+    }
+    if !ovf {
+        if neg {
+            if mag <= 9223372036854775808 {
+                if mag == 9223372036854775808 {
+                    return .Neg(std.i64.MIN)
+                }
+                let iv: i64 = 0 - mag.to_i64()
+                return .Neg(iv)
+            }
+        } else {
+            return .Pos(mag)
+        }
+    }
+    let v = try {
+        std.num.parse_f64(tok)?
+    } catch {
+        std.Malformed { .. } => fail jp_err_at(p.src, p.at, "invalid number")
+    }
+    if !std.f64.is_finite(v) {
+        fail jp_err_at(p.src, p.at, "number out of range")
+    }
+    .Float(v)
+}
+
+fn Jp.parse_array(mut p: Jp) -> Json fails { JsonError } {
+    p.depth += 1
+    if p.depth > 127 {
+        fail jp_err_at(p.src, p.at, "recursion limit exceeded")
+    }
+    p.at += 1
+    let items: Vec<Json> = []
+    p.skip_ws()
+    if p.at >= p.src.len() {
+        fail jp_err_at(p.src, p.at, "EOF while parsing a list")
+    }
+    if p.src.byte(p.at) == ']' {
+        p.at += 1
+        p.depth -= 1
+        return .Arr(items)
+    }
+    loop {
+        let v = p.parse_value()?
+        items.push(v)
+        p.skip_ws()
+        if p.at >= p.src.len() {
+            fail jp_err_at(p.src, p.at, "EOF while parsing a list")
+        }
+        let b = p.src.byte(p.at)
+        if b == ',' {
+            p.at += 1
+            continue
+        }
+        if b == ']' {
+            p.at += 1
+            break
+        }
+        fail jp_err_at(p.src, p.at, "expected `,` or `]`")
+    }
+    p.depth -= 1
+    .Arr(items)
+}
+
+fn Jp.parse_object(mut p: Jp) -> Json fails { JsonError } {
+    p.depth += 1
+    if p.depth > 127 {
+        fail jp_err_at(p.src, p.at, "recursion limit exceeded")
+    }
+    p.at += 1
+    let entries: Vec<(str, Json)> = []
+    let seen: Map<str, u64> = Map.new()
+    p.skip_ws()
+    if p.at >= p.src.len() {
+        fail jp_err_at(p.src, p.at, "EOF while parsing an object")
+    }
+    if p.src.byte(p.at) == '}' {
+        p.at += 1
+        p.depth -= 1
+        return .Obj(entries)
+    }
+    loop {
+        p.skip_ws()
+        if p.at >= p.src.len() {
+            fail jp_err_at(p.src, p.at, "EOF while parsing an object")
+        }
+        if p.src.byte(p.at) != '"' {
+            fail jp_err_at(p.src, p.at, "key must be a string")
+        }
+        let key = p.parse_string()?
+        p.skip_ws()
+        if p.at >= p.src.len() {
+            fail jp_err_at(p.src, p.at, "EOF while parsing an object")
+        }
+        if p.src.byte(p.at) != ':' {
+            fail jp_err_at(p.src, p.at, "expected `:`")
+        }
+        p.at += 1
+        let val = p.parse_value()?
+        if seen.lookup(key) is .Some(idx) {
+            entries[idx] = (key.clone(), val)
+        } else {
+            let idx = entries.len()
+            seen.insert(key.clone(), idx)
+            entries.push((key, val))
+        }
+        p.skip_ws()
+        if p.at >= p.src.len() {
+            fail jp_err_at(p.src, p.at, "EOF while parsing an object")
+        }
+        let b = p.src.byte(p.at)
+        if b == ',' {
+            p.at += 1
+            continue
+        }
+        if b == '}' {
+            p.at += 1
+            break
+        }
+        fail jp_err_at(p.src, p.at, "expected `,` or `}`")
+    }
+    std.slice.sort_by(mut entries, |a, b| std.text.cmp(a.0, b.0))
+    p.depth -= 1
+    .Obj(entries)
+}
+
+fn Jp.parse_value(mut p: Jp) -> Json fails { JsonError } {
+    p.skip_ws()
+    if p.at >= p.src.len() {
+        fail jp_err_at(p.src, p.at, "EOF while parsing a value")
+    }
+    let b = p.src.byte(p.at)
+    if b == '{' { return p.parse_object()? }
+    if b == '[' { return p.parse_array()? }
+    if b == '"' { return .Str(p.parse_string()?) }
+    if b == '-' || (b >= '0' && b <= '9') { return .Num(p.parse_number()?) }
+    if b == 't' {
+        p.expect_lit("true")?
+        return .Bool(true)
+    }
+    if b == 'f' {
+        p.expect_lit("false")?
+        return .Bool(false)
+    }
+    if b == 'n' {
+        p.expect_lit("null")?
+        return .Null
+    }
+    fail jp_err_at(p.src, p.at, "expected value")
+}
+
+/// Parses one JSON document (strict RFC 8259, 127-container depth limit, trailing data rejected).
+pub fn json_parse(src: str) -> Json fails { JsonError } {
+    let p = Jp { src, at: 0, depth: 0 }
+    let v = p.parse_value()?
+    p.skip_ws()
+    if p.at < p.src.len() {
+        fail jp_err_at(p.src, p.at, "trailing characters")
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// JSON serialization
+// ---------------------------------------------------------------------------
+
+const JSON_HEX_LOWER: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+/// Writes a JSON string literal like serde_json: escapes control bytes, `"` and `\`.
+/// Non-ASCII bytes pass through unchanged, and 0x7F is not escaped.
+pub fn json_write_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        if out.len() > MAX_OUTPUT_BYTES { return }
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 0x08 {
+            out.push_str("\\b")
+        } else if b == 0x09 {
+            out.push_str("\\t")
+        } else if b == 0x0A {
+            out.push_str("\\n")
+        } else if b == 0x0C {
+            out.push_str("\\f")
+        } else if b == 0x0D {
+            out.push_str("\\r")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(JSON_HEX_LOWER[(b >> 4).to_u64()])
+            out.push_byte(JSON_HEX_LOWER[(b & 15).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn json_num_into(mut out: std.bytes.Bytes, n: JsonNum) {
+    match n {
+        .Pos(v) => out.push_u64(v),
+        .Neg(v) => out.push_i64(v),
+        .Float(v) => {
+            let buf: [u8; 64] = [0u8; 64]
+            let at: u64 = 0
+            std.json.put_f64(mut buf, mut at, v)
+            out.push_bytes(buf[0..at])
+        },
+    }
+}
+
+pub fn json_write_compact(mut out: std.bytes.Bytes, j: Json) fails { file_converter.ConvertError } {
+    if out.len() > MAX_OUTPUT_BYTES {
+        fail file_converter.convert_error("Output is too large")
+    }
+    match j {
+        .Null => out.push_str("null"),
+        .Bool(v) => if v { out.push_str("true") } else { out.push_str("false") },
+        .Str(s) => json_write_string(mut out, s),
+        .Num(n) => json_num_into(mut out, n),
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                json_write_compact(mut out, items[i])?
+            }
+            out.push_byte(']')
+        },
+        .Obj(entries) => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 { out.push_byte(',') }
+                json_write_string(mut out, entries[i].0)
+                out.push_byte(':')
+                json_write_compact(mut out, entries[i].1)?
+            }
+            out.push_byte('}')
+        },
+    }
+    if out.len() > MAX_OUTPUT_BYTES {
+        fail file_converter.convert_error("Output is too large")
+    }
+}
+
+fn json_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth {
+        out.push_str("  ")
+    }
+}
+
+/// serde_json's `to_string_pretty` layout: 2-space indent, `[]`/`{}` when empty.
+pub fn json_write_pretty(mut out: std.bytes.Bytes, j: Json, depth: u64) fails { file_converter.ConvertError } {
+    if out.len() > MAX_OUTPUT_BYTES {
+        fail file_converter.convert_error("Output is too large")
+    }
+    match j {
+        .Null => out.push_str("null"),
+        .Bool(v) => if v { out.push_str("true") } else { out.push_str("false") },
+        .Str(s) => json_write_string(mut out, s),
+        .Num(n) => json_num_into(mut out, n),
+        .Arr(items) => {
+            if items.len() == 0 {
+                out.push_str("[]")
+            } else {
+                out.push_str("[\n")
+                for i in 0..items.len() {
+                    if i > 0 { out.push_str(",\n") }
+                    json_indent(mut out, depth + 1)
+                    json_write_pretty(mut out, items[i], depth + 1)?
+                }
+                out.push_byte('\n')
+                json_indent(mut out, depth)
+                out.push_byte(']')
+            }
+        },
+        .Obj(entries) => {
+            if entries.len() == 0 {
+                out.push_str("{}")
+            } else {
+                out.push_str("{\n")
+                for i in 0..entries.len() {
+                    if i > 0 { out.push_str(",\n") }
+                    json_indent(mut out, depth + 1)
+                    json_write_string(mut out, entries[i].0)
+                    out.push_str(": ")
+                    json_write_pretty(mut out, entries[i].1, depth + 1)?
+                }
+                out.push_byte('\n')
+                json_indent(mut out, depth)
+                out.push_byte('}')
+            }
+        },
+    }
+    if out.len() > MAX_OUTPUT_BYTES {
+        fail file_converter.convert_error("Output is too large")
+    }
+}
+
+/// The CSV-field spelling of a JSON value: strings raw, null empty, arrays/objects compact JSON.
+pub fn json_field_into(mut out: std.bytes.Bytes, j: Json) fails { file_converter.ConvertError } {
+    match j {
+        .Null => (),
+        .Bool(v) => if v { out.push_str("true") } else { out.push_str("false") },
+        .Str(s) => out.push_str(s),
+        .Num(n) => json_num_into(mut out, n),
+        .Arr(_) => json_write_compact(mut out, j)?,
+        .Obj(_) => json_write_compact(mut out, j)?,
+    }
+}

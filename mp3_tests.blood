@@ -1,0 +1,199 @@
+namespace file_converter.mp3
+
+priv fn hdr4(a: u8, b: u8, c: u8, d: u8) -> [u8; 4] {
+    [a, b, c, d]
+}
+
+priv fn set_bits(mut buf: [u8], mut pos: u64, v: u64, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        let bit = (v >> (n - 1 - i).to_u32()) & 1
+        if bit != 0 {
+            let bi = pos >> 3
+            if bi < buf.len() {
+                let sh: u8 = (7u64 - (pos & 7)).to_u8()
+                buf[bi] = buf[bi] | (1u8 << sh)
+            }
+        }
+        pos += 1
+        i += 1
+    }
+}
+
+/// Builds a 136-byte Layer I MPEG-1 128 kbps 44.1 kHz frame with one allocated
+/// subband (sb0) and constant 2-bit sample codes.
+priv fn synth_layer1_stereo() -> [u8; 136] {
+    let buf: [u8; 136] = [0; 136]
+    let bp: u64 = 0
+    set_bits(mut buf, mut bp, 0xff, 8)
+    set_bits(mut buf, mut bp, 0xff, 8)
+    set_bits(mut buf, mut bp, 0x40, 8)
+    set_bits(mut buf, mut bp, 0x00, 8)
+    // allocations: 32 subbands x 2 channels x 4 bits; sb0 ch0 = 1, others 0.
+    set_bits(mut buf, mut bp, 1, 4)
+    set_bits(mut buf, mut bp, 0, 4)
+    let i: u64 = 0
+    while i < 31 {
+        set_bits(mut buf, mut bp, 0, 4)
+        set_bits(mut buf, mut bp, 0, 4)
+        i += 1
+    }
+    // scalefactors: sb0 ch0 = index 3 (1.0)
+    set_bits(mut buf, mut bp, 3, 6)
+    // samples: 12 slots, 2 bits each for sb0 ch0
+    let s: u64 = 0
+    while s < 12 {
+        set_bits(mut buf, mut bp, 0, 2)
+        s += 1
+    }
+    buf
+}
+
+priv fn synth_layer1_mono_silence() -> [u8; 136] {
+    let buf: [u8; 136] = [0; 136]
+    let bp: u64 = 0
+    set_bits(mut buf, mut bp, 0xff, 8)
+    set_bits(mut buf, mut bp, 0xff, 8)
+    set_bits(mut buf, mut bp, 0x40, 8)
+    set_bits(mut buf, mut bp, 0xc0, 8)
+    buf
+}
+
+test "header fields and frame lengths" {
+    let h = parse_header(hdr4(0xff, 0xfb, 0x90, 0x64), 0)
+    assert h is .Some(x) && x.layer == 3 && x.version == 3 && x.rate == 44100 && x.channels == 2 && x.frame_len == 417 && !x.crc
+    let hp = parse_header(hdr4(0xff, 0xfb, 0x92, 0x64), 0)
+    assert hp is .Some(x) && x.frame_len == 418
+    let h2 = parse_header(hdr4(0xff, 0xfd, 0x80, 0x04), 0)
+    assert h2 is .Some(x) && x.layer == 2 && x.frame_len == 417
+    let h1 = parse_header(hdr4(0xff, 0xff, 0x40, 0xc0), 0)
+    assert h1 is .Some(x) && x.layer == 1 && x.channels == 1 && x.frame_len == 136
+    let hl3 = parse_header(hdr4(0xff, 0xf3, 0x80, 0x00), 0)
+    assert hl3 is .Some(x) && x.version == 2 && x.rate == 22050 && x.frame_len == 208
+    let hl25 = parse_header(hdr4(0xff, 0xe3, 0x28, 0xc0), 0)
+    assert hl25 is .Some(x) && x.version == 0 && x.rate == 8000 && x.frame_len == 144
+}
+
+test "invalid headers are rejected" {
+    assert parse_header(hdr4(0xff, 0xfb, 0x00, 0x00), 0).is_none()
+    assert parse_header(hdr4(0xff, 0xfb, 0xf0, 0x00), 0).is_none()
+    assert parse_header(hdr4(0xff, 0xf9, 0x90, 0x00), 0).is_none()
+    assert parse_header(hdr4(0xff, 0xeb, 0x90, 0x00), 0).is_none()
+    assert parse_header(hdr4(0xff, 0xfb, 0x9c, 0x00), 0).is_none()
+    assert parse_header(hdr4(0xfe, 0xfb, 0x90, 0x00), 0).is_none()
+    assert parse_header(hdr4(0xff, 0xfb, 0x90, 0x00), 2).is_none()
+}
+
+test "ID3v2 skipping and leading garbage" {
+    let tag = b"ID3\x03\x00\x00\x00\x00\x00\x05hello"
+    assert skip_id3v2(tag) == 15
+    // footer flag set: header(10) + 2 + footer(10)
+    let tag4f = b"ID3\x04\x00\x10\x00\x00\x00\x02abxxxxxxxxxxID3"
+    assert skip_id3v2(tag4f) == 22
+    assert skip_id3v2(tag) == 15
+    let lead: [u8; 150] = [0; 150]
+    lead[4] = 0xff
+    lead[5] = 0xff
+    lead[6] = 0x40
+    lead[7] = 0xc0
+    assert find_frame(lead, 0, .None) == 4
+    assert find_frame(b"\x12\x34\x56\x78\xff\xfb\x90\x64", 0, .None) == 9
+}
+
+test "scalefactor and band tables are consistent" {
+    assert SFACT[0] == 2.0 && SFACT[3] == 1.0 && (SFACT[63] - 0.00000095367431640625).abs() < 1.0e-24
+    for t in 0u64..6 {
+        let sl: u64 = 0
+        let ss: u64 = 0
+        for b in 0u64..22 { sl += SFB_LONG[t * 22 + b].to_u64() }
+        for b in 0u64..13 { ss += SFB_SHORT[t * 13 + b].to_u64() }
+        assert sl == 576 && ss == 192
+    }
+    assert CLASS_LEVELS[16] == 65535 && CLASS_BITS[16] == 16
+    assert ALLOC_SBLIMIT[0] == 27 && ALLOC_SBLIMIT[1] == 30 && ALLOC_SBLIMIT[2] == 8 && ALLOC_SBLIMIT[3] == 12 && ALLOC_SBLIMIT[4] == 30
+}
+
+test "layer II quantization helpers" {
+    assert bits_for_levels(3) == 2 && bits_for_levels(5) == 3 && bits_for_levels(9) == 4 && bits_for_levels(17) == 5 && bits_for_levels(65535) == 16
+    let v = l2_req(0, 2, 4.0 / 3.0, 0.5)
+    assert (v + 2.0 / 3.0).abs() < 1.0e-12
+    let v2 = l2_req(2, 2, 4.0 / 3.0, 0.5)
+    assert (v2 - 2.0 / 3.0).abs() < 1.0e-12
+}
+
+test "huffman tree decode from spec table 1" {
+    let md = MainData { buf: [0u8; 4096], len: 0, base: 0, total: 0 }
+    md_append(mut md, b"\xa0\x00", 0, 2)
+    let pos0: u64 = 0
+    let (x0, y0, p0, s0) = pair_decode(md, mut pos0, 8, 1)
+    assert s0 == 0 && x0 == 0 && y0 == 0 && p0 == 1
+    let pos1: u64 = 1
+    let (x1, y1, p1, s1) = pair_decode(md, mut pos1, 8, 1)
+    assert s1 == 0 && x1 == 1 && y1 == 0 && p1 == 4
+    let pos2: u64 = 0
+    let (x2, y2, p2, s2) = pair_decode(md, mut pos2, 8, 0)
+    assert s2 == 0 && x2 == 0 && y2 == 0 && p2 == 0
+    let pos3: u64 = 0
+    let (_x3, _y3, _p3, s3) = pair_decode(md, mut pos3, 8, 4)
+    assert s3 != 0
+}
+
+test "layer I stereo decodes per spec" {
+    let frame = synth_layer1_stereo()
+    let audio = decode_mp3(frame)?
+    assert audio.rate == 44100 && audio.channels == 2
+    assert audio.samples.len() == 768
+    let peak: f32 = 0.0
+    for v in audio.samples { if v.abs() > peak { peak = v.abs() } }
+    assert peak > 0.5
+    // right channel carries no allocation and must stay silent
+    let idx: u64 = 0
+    while idx < 384 {
+        assert audio.samples[idx * 2 + 1].abs() < 1.0e-9
+        idx += 1
+    }
+}
+
+test "layer I silence and MPEG-2.5 8 kHz error" {
+    let frame = synth_layer1_mono_silence()
+    let audio = decode_mp3(frame)?
+    assert audio.channels == 1 && audio.samples.len() == 384
+    for v in audio.samples { assert v.abs() < 1.0e-9 }
+    // MPEG-2.5 8 kHz has no table in the ISO specs and must fail clearly.
+    let f8: [u8; 144] = [0; 144]
+    f8[0] = 0xff
+    f8[1] = 0xe3
+    f8[2] = 0x28
+    f8[3] = 0xc0
+    let ok = try {
+        let _ = decode_mp3(f8)?
+        true
+    } catch {
+        file_converter.ConvertError { .. } => false
+    }
+    assert !ok
+}
+
+test "empty, garbage and truncated input fail without trapping" {
+    let bad1 = try {
+        let _ = decode_mp3(b"")?
+        true
+    } catch {
+        file_converter.ConvertError { .. } => false
+    }
+    assert !bad1
+    let bad2 = try {
+        let _ = decode_mp3(b"ID3\x03\x00\x00\x00\x00\x00\x0ahello12345world")?
+        true
+    } catch {
+        file_converter.ConvertError { .. } => false
+    }
+    assert !bad2
+    let bad3 = try {
+        let _ = decode_mp3(b"\xff\xfb\x90\x64\x00\x00\x00")?
+        true
+    } catch {
+        file_converter.ConvertError { .. } => false
+    }
+    assert !bad3
+}

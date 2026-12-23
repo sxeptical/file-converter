@@ -1,0 +1,207 @@
+namespace file_converter.image
+
+/// A decoded image together with the source channel count (for the verbose report).
+pub struct Loaded {
+    pub image: image.Image
+    pub channels: u8
+}
+
+priv fn starts_with(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn is_png(bytes: [u8]) -> bool {
+    starts_with(bytes, b"\x89PNG\x0D\x0A\x1A\x0A")
+}
+
+priv fn is_jpeg(bytes: [u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8
+}
+
+priv fn is_gif(bytes: [u8]) -> bool {
+    starts_with(bytes, b"GIF87a") || starts_with(bytes, b"GIF89a")
+}
+
+priv fn is_webp(bytes: [u8]) -> bool {
+    bytes.len() >= 12 && std.bytes.eq(bytes[0..4], b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
+}
+
+priv fn is_bmp(bytes: [u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 'B' && bytes[1] == 'M'
+}
+
+priv fn is_tiff(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && ((bytes[0] == 'I' && bytes[1] == 'I') || (bytes[0] == 'M' && bytes[1] == 'M'))
+}
+
+priv fn caps() -> image.Caps {
+    image.Caps { max_pixels: file_converter.MAX_IMAGE_PIXELS, max_chunks: image.DEFAULT_MAX_CHUNKS }
+}
+
+priv fn decode_pkg(bytes: [u8], caps: image.Caps) -> image.Image fails { file_converter.ConvertError } {
+    try {
+        image.decode(bytes, caps)?
+    } catch {
+        image.Error.Malformed => fail file_converter.convert_error("malformed or truncated image data"),
+        image.Error.Unsupported => fail file_converter.convert_error("unsupported image data"),
+        image.Error.PixelLimit { w, h } => fail file_converter.convert_error("image dimensions ${w}x${h} exceed the supported pixel limit"),
+    }
+}
+
+priv fn inspect_pkg(bytes: [u8], caps: image.Caps) -> image.Header fails { file_converter.ConvertError } {
+    try {
+        image.inspect(bytes, caps)?
+    } catch {
+        image.Error.Malformed => fail file_converter.convert_error("malformed or truncated image data"),
+        image.Error.Unsupported => fail file_converter.convert_error("unsupported image data"),
+        image.Error.PixelLimit { w, h } => fail file_converter.convert_error("image dimensions ${w}x${h} exceed the supported pixel limit"),
+    }
+}
+
+/// Decodes `bytes` with the decoder selected by `from`. The content must match that format.
+pub fn decode_image(bytes: [u8], from: file_converter.Format) -> Loaded fails { file_converter.ConvertError } {
+    let c = caps()
+    match from {
+        .Png => {
+            if !is_png(bytes) { fail file_converter.convert_error("data does not look like a PNG image") }
+            let header = inspect_pkg(bytes, c)?
+            let img = decode_pkg(bytes, c)?
+            let channels: u8 = if bytes.len() >= 26u64 {
+                match bytes[25] {
+                    0u8 => 1u8,
+                    2u8 => 3u8,
+                    3u8 => if header.has_alpha { 4u8 } else { 3u8 },
+                    4u8 => 2u8,
+                    6u8 => 4u8,
+                    _ => 4u8,
+                }
+            } else {
+                4u8
+            }
+            Loaded { image: img, channels }
+        }
+        .Jpeg => {
+            if !is_jpeg(bytes) { fail file_converter.convert_error("data does not look like a JPEG image") }
+            let header = inspect_pkg(bytes, c)?
+            let img = decode_pkg(bytes, c)?
+            let channels: u8 = if header.channels <= 1u8 { 1u8 } else { 3u8 }
+            Loaded { image: img, channels }
+        }
+        .Gif => {
+            if !is_gif(bytes) { fail file_converter.convert_error("data does not look like a GIF image") }
+            let img = decode_pkg(bytes, c)?
+            Loaded { image: img, channels: 4u8 }
+        }
+        .WebP => {
+            if !is_webp(bytes) { fail file_converter.convert_error("data does not look like a WebP image") }
+            let header = inspect_pkg(bytes, c)?
+            let img = decode_pkg(bytes, c)?
+            let channels: u8 = if header.has_alpha { 4u8 } else { 3u8 }
+            Loaded { image: img, channels }
+        }
+        .Bmp => {
+            if !is_bmp(bytes) { fail file_converter.convert_error("data does not look like a BMP image") }
+            let header = inspect_pkg(bytes, c)?
+            let img = decode_pkg(bytes, c)?
+            let channels: u8 = if header.channels <= 1u8 { 3u8 } else { header.channels }
+            Loaded { image: img, channels }
+        }
+        .Tiff => {
+            if !is_tiff(bytes) { fail file_converter.convert_error("data does not look like a TIFF image") }
+            let t = file_converter.tiff.decode(bytes)?
+            let img = image.Image { w: t.w, h: t.h, pixels: t.pixels }
+            Loaded { image: img, channels: t.channels }
+        }
+        _ => fail file_converter.convert_error("unsupported image format"),
+    }
+}
+
+/// Picks the TIFF sample layout that stores the decoded pixels losslessly.
+pub fn classify_pixels(pixels: [u8]) -> file_converter.tiff.Kind {
+    let gray = true
+    let opaque = true
+    let n = pixels.len() / 4u64
+    for i in 0..n {
+        let p = i * 4u64
+        if pixels[p] != pixels[p + 1u64] || pixels[p] != pixels[p + 2u64] { gray = false }
+        if pixels[p + 3u64] != 255u8 { opaque = false }
+        if !gray && !opaque { break }
+    }
+    if gray && opaque {
+        .Gray
+    } else if opaque {
+        .Rgb
+    } else {
+        .Rgba
+    }
+}
+
+priv fn encode_error(to: file_converter.Format, e: image.Error) -> file_converter.ConvertError {
+    match e {
+        image.Error.Malformed => file_converter.convert_error("Failed to save image as ${to.label()}: malformed image data"),
+        image.Error.Unsupported => file_converter.convert_error("Failed to save image as ${to.label()}: the encoder does not support this image"),
+        image.Error.PixelLimit { w, h } => file_converter.convert_error("Failed to save image as ${to.label()}: dimensions ${w}x${h} exceed the supported pixel limit"),
+    }
+}
+
+/// Encodes `img` in `to`. JPEG quality is clamped to 1..=100 by the encoder.
+pub fn encode_image(move img: image.Image, to: file_converter.Format, quality: u8) -> Vec<u8> fails { file_converter.ConvertError } {
+    match to {
+        .Png => try { image.png_encode(img)? } catch { e => fail encode_error(.Png, e) },
+        .Jpeg => {
+            let q: u32 = if quality == 0u8 { 1u32 } else { quality.to_u32() }
+            try { image.jpeg_encode(img, q)? } catch { e => fail encode_error(.Jpeg, e) }
+        }
+        .WebP => try { image.webp_encode(img)? } catch { e => fail encode_error(.WebP, e) },
+        .Bmp => try { image.bmp_encode(img)? } catch { e => fail encode_error(.Bmp, e) },
+        .Gif => {
+            if img.w == 0u32 || img.h == 0u32 || img.w > 65535u32 || img.h > 65535u32 {
+                fail file_converter.convert_error("Failed to save image as GIF: dimensions ${img.w}x${img.h} exceed the 65535-pixel side limit")
+            }
+            let n = img.w.to_u64() * img.h.to_u64()
+            let quantized = file_converter.quantize.quantize(img.pixels.view_of(), n)?
+            file_converter.gif.write(img.w, img.h, move quantized)?
+        }
+        .Tiff => {
+            let kind = classify_pixels(img.pixels.view_of())
+            file_converter.tiff.encode(img.w, img.h, img.pixels.view_of(), kind)
+        }
+        _ => fail file_converter.convert_error("unsupported image format"),
+    }
+}
+
+/// Convert an image from one format to another.
+pub fn convert_image(
+    input: str,
+    output: str,
+    from: file_converter.Format,
+    to: file_converter.Format,
+    quality: Option<u8>,
+    verbose: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    file_converter.note(verbose, "Reading image: ${input}")
+    let bytes = file_converter.read_input(input)?
+    let loaded = try {
+        decode_image(bytes.view_of(), from)?
+    } catch {
+        file_converter.ConvertError { message } => fail file_converter.convert_error("Failed to open image: ${input}: ${message}")
+    }
+    file_converter.note(verbose, "Loaded ${loaded.image.w}x${loaded.image.h} image (${loaded.channels} channels)")
+    let encoded: Vec<u8> = match to {
+        .Jpeg => {
+            let q: u8 = std.num.min<u8>(quality ?? 90u8, 100u8)
+            file_converter.note(verbose, "Encoding JPEG with quality ${q}")
+            encode_image(move loaded.image, to, q)?
+        }
+        other => {
+            file_converter.note(verbose, "Saving as ${other.label()}")
+            encode_image(move loaded.image, to, 90u8)?
+        }
+    }
+    file_converter.write_output(output, encoded.view_of())?
+    file_converter.note(verbose, "Successfully wrote: ${output}")
+}

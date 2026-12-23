@@ -1,0 +1,42 @@
+namespace file_converter
+
+fn print(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Error: could not write to stdout")
+    }
+}
+
+/// Runs the command line and answers the exit status.
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    try {
+        match file_converter.cli.parse(args)? {
+            .Help => print(file_converter.cli.help_text()),
+            .Version => print("${file_converter.cli.VERSION}\n"),
+            .List => print(file_converter.cli.list_text()),
+            .Convert(c) => file_converter.cli.run_convert(c)?,
+        }
+        0
+    } catch {
+        file_converter.cli.UsageError { message } => {
+            std.sys.Stdio.eprintln("error: ${message}\n\nFor more information, try '--help'.")
+            2
+        }
+        file_converter.ConvertError { message } => {
+            std.sys.Stdio.eprintln("Error: ${message}")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() {
+            file_converter.gui.run_gui()
+        } else {
+            file_converter.run_cli(args)
+        }
+    }
+}

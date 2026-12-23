@@ -1,0 +1,300 @@
+namespace file_converter.gif
+
+priv fn abs_diff(a: u8, b: u8) -> u64 {
+    let x = a.to_i64()
+    let y = b.to_i64()
+    if x > y { (x - y).to_u64() } else { (y - x).to_u64() }
+}
+
+priv fn rgba(mut px: Vec<u8>, r: u8, g: u8, b: u8, a: u8) {
+    px.push(r)
+    px.push(g)
+    px.push(b)
+    px.push(a)
+}
+
+priv fn make_rgba(w: u32, h: u32, mode: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x.to_u64() * 255u64) / std.num.max<u64>(w.to_u64() - 1u64, 1u64)).to_u8()
+            let g = ((y.to_u64() * 255u64) / std.num.max<u64>(h.to_u64() - 1u64, 1u64)).to_u8()
+            let b = (((x.to_u64() * 13u64 + y.to_u64() * 29u64 + (x.to_u64() * y.to_u64()) % 97u64) * 7u64) % 256u64).to_u8()
+            let a: u8 = if mode == 1u8 {
+                if (x.to_u64() + y.to_u64()) % 9u64 == 0u64 { 0u8 } else if (x.to_u64() * 3u64 + y.to_u64()) % 7u64 == 0u64 { 128u8 } else { 255u8 }
+            } else {
+                255u8
+            }
+            v.push(r)
+            v.push(g)
+            v.push(b)
+            v.push(a)
+        }
+    }
+    v
+}
+
+test "quantize keeps exact colors and transparency for small palettes" {
+    let px: Vec<u8> = []
+    rgba(mut px, 9, 8, 7, 0)      // first transparent pixel fixes the hidden RGB
+    rgba(mut px, 200, 10, 20, 255)
+    rgba(mut px, 9, 8, 7, 0)      // transparent, differing RGB must be unified
+    rgba(mut px, 30, 40, 50, 128) // partial alpha becomes opaque
+    rgba(mut px, 100, 110, 120, 255)
+    rgba(mut px, 100, 110, 120, 255)
+    let q = file_converter.quantize.quantize(px.view_of(), 6u64)?
+    assert q.transparent is .Some(_)
+    assert q.palette.len() == 4u64 * 3u64
+    assert q.indices.len() == 6u64
+    let gif = write(3u32, 2u32, move q)?
+    assert gif.len() >= 14u64
+    assert gif[0u64] == 'G' && gif[1u64] == 'I' && gif[2u64] == 'F' && gif[3u64] == '8' && gif[4u64] == '9' && gif[5u64] == 'a'
+    assert gif[gif.len() - 1u64] == 0x3bu8
+    let img = image.decode(gif.view_of(), image.Caps.default())?
+    assert img.w == 3u32 && img.h == 2u32 && img.pixels.len() == 24u64
+    let want: Vec<u8> = [
+        9u8, 8, 7, 0,
+        200, 10, 20, 255,
+        9, 8, 7, 0,
+        30, 40, 50, 255,
+        100, 110, 120, 255,
+        100, 110, 120, 255,
+    ]
+    for i in 0..24u64 { assert img.pixels[i] == want[i] }
+}
+
+test "quantize compresses more than 256 colors with good fidelity" {
+    let w = 48u32
+    let h = 36u32
+    let n = w.to_u64() * h.to_u64()
+    let px = make_rgba(w, h, 0u8)
+    let q = file_converter.quantize.quantize(px.view_of(), n)?
+    assert q.transparent is .None
+    assert q.palette.len() >= 3u64 && q.palette.len() <= 768u64 && q.palette.len() % 3u64 == 0u64
+    assert q.indices.len() == n
+    let gif = write(w, h, move q)?
+    let img = image.decode(gif.view_of(), image.Caps.default())?
+    assert img.w == w && img.h == h
+    let sum: u64 = 0u64
+    let peak: u64 = 0u64
+    for i in 0..n {
+        let p = i * 4u64
+        assert img.pixels[p + 3u64] == 255u8
+        for c in 0..3u64 {
+            let a = px[p + c].to_i64()
+            let b = img.pixels[p + c].to_i64()
+            let d = if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+            sum += d
+            peak = std.num.max<u64>(peak, d)
+        }
+    }
+    // Mean absolute channel error stays well below the reference NeuQuant's (about 15 here).
+    assert sum < n * 3u64 * 14u64
+    assert peak <= 48u64
+}
+
+test "quantize handles transparency together with many colors" {
+    let w = 40u32
+    let h = 30u32
+    let n = w.to_u64() * h.to_u64()
+    let px = make_rgba(w, h, 1u8)
+    // Make the first pixel transparent with a distinctive hidden RGB.
+    px[0u64] = 17u8
+    px[1u64] = 34u8
+    px[2u64] = 51u8
+    px[3u64] = 0u8
+    let q = file_converter.quantize.quantize(px.view_of(), n)?
+    assert q.transparent is .Some(_)
+    assert q.palette.len() <= 768u64 && q.palette.len() % 3u64 == 0u64
+    let gif = write(w, h, move q)?
+    let img = image.decode(gif.view_of(), image.Caps.default())?
+    assert img.w == w && img.h == h
+    let opaque_sum: u64 = 0u64
+    let opaque_n: u64 = 0u64
+    let peak: u64 = 0u64
+    for i in 0..n {
+        let p = i * 4u64
+        let a = img.pixels[p + 3u64]
+        if px[p + 3u64] == 0u8 {
+            assert a == 0u8
+            assert img.pixels[p] == 17u8 && img.pixels[p + 1u64] == 34u8 && img.pixels[p + 2u64] == 51u8
+        } else {
+            assert a == 255u8
+            for c in 0..3u64 {
+                let x = px[p + c].to_i64()
+                let y = img.pixels[p + c].to_i64()
+                let d = if x > y { (x - y).to_u64() } else { (y - x).to_u64() }
+                opaque_sum += d
+                peak = std.num.max<u64>(peak, d)
+            }
+            opaque_n += 1u64
+        }
+    }
+    assert opaque_n > 0u64
+    assert opaque_sum < opaque_n * 3u64 * 14u64
+    assert peak <= 48u64
+}
+
+test "quantize exact palette boundary and all-transparent images" {
+    // 256 opaque colors fit exactly.
+    let px256: Vec<u8> = Vec.with_capacity_u8(256u64 * 4u64)
+    for i in 0..256u64 { rgba(mut px256, i.to_u8(), (255u64 - i).to_u8(), (i * 7u64 % 256u64).to_u8(), 255u8) }
+    let q = file_converter.quantize.quantize(px256.view_of(), 256u64)?
+    assert q.transparent is .None
+    assert q.palette.len() == 256u64 * 3u64
+    let gif = write(16u32, 16u32, move q)?
+    let img = image.decode(gif.view_of(), image.Caps.default())?
+    for i in 0..256u64 {
+        assert img.pixels[i * 4u64] == px256[i * 4u64]
+        assert img.pixels[i * 4u64 + 1u64] == px256[i * 4u64 + 1u64]
+        assert img.pixels[i * 4u64 + 2u64] == px256[i * 4u64 + 2u64]
+        assert img.pixels[i * 4u64 + 3u64] == 255u8
+    }
+
+    // 255 opaque + transparency fits exactly; 256 opaque + transparency does not.
+    let mixed: Vec<u8> = Vec.with_capacity_u8(256u64 * 4u64)
+    for i in 0..256u64 { rgba(mut mixed, i.to_u8(), (i * 3u64 % 256u64).to_u8(), (i * 5u64 % 256u64).to_u8(), 255u8) }
+    mixed[3u64] = 0u8
+    mixed[0u64] = 77u8
+    mixed[1u64] = 88u8
+    mixed[2u64] = 99u8
+    let q2 = file_converter.quantize.quantize(mixed.view_of(), 256u64)?
+    assert q2.transparent is .Some(_)
+    assert q2.palette.len() <= 768u64
+    let gif2 = write(16u32, 16u32, move q2)?
+    let img2 = image.decode(gif2.view_of(), image.Caps.default())?
+    assert img2.pixels[3u64] == 0u8 && img2.pixels[0u64] == 77u8 && img2.pixels[1u64] == 88u8 && img2.pixels[2u64] == 99u8
+
+    // All transparent, 2x2, different hidden RGB: one palette entry with the first pixel's RGB.
+    let trans: Vec<u8> = [
+        10u8, 20, 30, 0,
+        40, 50, 60, 0,
+        70, 80, 90, 0,
+        1, 2, 3, 0,
+    ]
+    let q3 = file_converter.quantize.quantize(trans.view_of(), 4u64)?
+    assert q3.palette.len() == 3u64
+    assert q3.transparent == .Some(0u8)
+    let gif3 = write(2u32, 2u32, move q3)?
+    let img3 = image.decode(gif3.view_of(), image.Caps.default())?
+    for i in 0..4u64 {
+        assert img3.pixels[i * 4u64] == 10u8 && img3.pixels[i * 4u64 + 1u64] == 20u8 && img3.pixels[i * 4u64 + 2u64] == 30u8 && img3.pixels[i * 4u64 + 3u64] == 0u8
+    }
+}
+
+test "gif writer handles 1x1 images and long LZW streams with dictionary resets" {
+    let one: Vec<u8> = [7u8, 8, 9, 0]
+    let q1 = file_converter.quantize.quantize(one.view_of(), 1u64)?
+    let g1 = write(1u32, 1u32, move q1)?
+    let i1 = image.decode(g1.view_of(), image.Caps.default())?
+    assert i1.w == 1u32 && i1.h == 1u32 && i1.pixels[0u64] == 7u8 && i1.pixels[3u64] == 0u8
+
+    let w = 200u32
+    let h = 120u32
+    let n = w.to_u64() * h.to_u64()
+    let palette: Vec<u8> = Vec.with_capacity_u8(768u64)
+    for i in 0..256u64 {
+        palette.push(i.to_u8())
+        palette.push((255u64 - i).to_u8())
+        palette.push((i * 37u64 % 256u64).to_u8())
+    }
+    let indices: Vec<u8> = Vec.with_capacity_u8(n)
+    let state: u64 = 0x1234_5678_9abc_def0u64
+    for _ in 0..n {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        indices.push((state >> 40u64).to_u8())
+    }
+    let g = write(w, h, file_converter.quantize.Quantized { palette: palette.clone(), indices, transparent: .None })?
+    let img = image.decode(g.view_of(), image.Caps.default())?
+    assert img.w == w && img.h == h
+    // Recompute the pseudo-random indices to compare every pixel.
+    state = 0x1234_5678_9abc_def0u64
+    for i in 0..n {
+        state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let idx = (state >> 40u64) & 0xffu64
+        let p = i * 4u64
+        assert img.pixels[p] == palette[idx * 3u64]
+        assert img.pixels[p + 1u64] == palette[idx * 3u64 + 1u64]
+        assert img.pixels[p + 2u64] == palette[idx * 3u64 + 2u64]
+        assert img.pixels[p + 3u64] == 255u8
+    }
+
+    // Non-power-of-two palette with a transparent index.
+    let q3 = file_converter.quantize.Quantized { palette: [1u8, 2, 3, 4, 5, 6, 7, 8, 9], indices: [0u8, 1, 2, 2, 1, 0], transparent: .Some(2u8) }
+    let g3 = write(3u32, 2u32, move q3)?
+    let i3 = image.decode(g3.view_of(), image.Caps.default())?
+    assert i3.pixels[0u64] == 1u8 && i3.pixels[3u64] == 255u8
+    assert i3.pixels[4u64] == 4u8 && i3.pixels[7u64] == 255u8
+    assert i3.pixels[8u64] == 7u8 && i3.pixels[11u64] == 0u8
+}
+
+test "gif writer and quantizer reject invalid requests" {
+    let good: Vec<u8> = []
+    let bad_palette: Vec<u8> = [1u8, 2, 3, 4]
+    let e0 = try { let _ = write(2u32, 2u32, file_converter.quantize.Quantized { palette: bad_palette, indices: [], transparent: .None })?; false } catch { file_converter.ConvertError { .. } => true }
+    assert e0
+    let q_short = file_converter.quantize.Quantized { palette: [1u8, 2, 3], indices: [], transparent: .None }
+    let e2 = try { let _ = write(2u32, 2u32, move q_short)?; false } catch { file_converter.ConvertError { .. } => true }
+    assert e2
+    let q_zero = file_converter.quantize.Quantized { palette: [1u8, 2, 3], indices: [], transparent: .None }
+    let e3 = try { let _ = write(0u32, 2u32, move q_zero)?; false } catch { file_converter.ConvertError { .. } => true }
+    assert e3
+    let q_wide = file_converter.quantize.Quantized { palette: [1u8, 2, 3], indices: Vec.filled(70000u64, 0u8), transparent: .None }
+    let e4 = try { let _ = write(70000u32, 1u32, move q_wide)?; false } catch { file_converter.ConvertError { .. } => true }
+    assert e4
+    let e5 = try { let _ = file_converter.quantize.quantize(good.view_of(), 4u64)?; false } catch { file_converter.ConvertError { .. } => true }
+    assert e5
+}
+
+test "quantize finds a transparent pixel that appears after many colors" {
+    let w = 32u32
+    let h = 16u32
+    let n = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity_u8(n * 4u64)
+    for i in 0..n {
+        if i + 1u64 == n {
+            rgba(mut px, 77, 88, 99, 0)
+        } else {
+            let x = i / 16u64
+            let y = i % 16u64
+            rgba(mut px, ((x * 9u64) % 256u64).to_u8(), ((y * 15u64) % 256u64).to_u8(), ((x * 3u64 + y * 5u64) % 256u64).to_u8(), 255)
+        }
+    }
+    let q = file_converter.quantize.quantize(px.view_of(), n)?
+    assert q.transparent is .Some(_)
+    let gif = write(w, h, move q)?
+    let img = image.decode(gif.view_of(), image.Caps.default())?
+    let p = (n - 1u64) * 4u64
+    assert img.pixels[p + 3u64] == 0u8
+    assert img.pixels[p] == 77u8 && img.pixels[p + 1u64] == 88u8 && img.pixels[p + 2u64] == 99u8
+    let opaque_peak: u64 = 0u64
+    for i in 0..(n - 1u64) {
+        let o = i * 4u64
+        assert img.pixels[o + 3u64] == 255u8
+        for c in 0..3u64 {
+            let d = abs_diff(px[o + c], img.pixels[o + c])
+            opaque_peak = std.num.max<u64>(opaque_peak, d)
+        }
+    }
+    assert opaque_peak <= 48u64
+}
+
+test "quantize handles many colors inside one histogram bin" {
+    // 512 distinct colors whose top five bits are all zero: the 5-bit histogram has one bin.
+    let px: Vec<u8> = Vec.with_capacity_u8(512u64 * 4u64)
+    for i in 0..512u64 { rgba(mut px, (i % 8u64).to_u8(), ((i / 8u64) % 8u64).to_u8(), (i / 64u64).to_u8(), 255u8) }
+    let q = file_converter.quantize.quantize(px.view_of(), 512u64)?
+    assert q.palette.len() >= 3u64 && q.palette.len() <= 768u64
+    let gif = write(32u32, 16u32, move q)?
+    let img = image.decode(gif.view_of(), image.Caps.default())?
+    let peak: u64 = 0u64
+    for i in 0..512u64 {
+        let p = i * 4u64
+        assert img.pixels[p + 3u64] == 255u8
+        for c in 0..3u64 {
+            let d = abs_diff(px[p + c], img.pixels[p + c])
+            peak = std.num.max<u64>(peak, d)
+        }
+    }
+    assert peak <= 8u64
+}

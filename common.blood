@@ -1,0 +1,61 @@
+namespace file_converter
+
+/// Every user-facing failure: one message, printed as `Error: <message>`.
+pub struct ConvertError {
+    pub message: str
+}
+
+/// Decoded PCM audio. `samples` is interleaved, scaled like the original decoder's f32 output
+/// (signed N-bit integers divided by 2^(N-1); unsigned 8-bit as `(x - 128) / 128`).
+pub struct Audio {
+    pub samples: Vec<f32>
+    pub rate: u32
+    pub channels: u32
+}
+
+/// Largest input file any converter reads (256 MiB).
+pub const MAX_INPUT_BYTES: u64 = 268_435_456
+
+/// Largest decoded image, in pixels (100 million).
+pub const MAX_IMAGE_PIXELS: u64 = 100_000_000
+
+/// Largest decoded audio, in interleaved samples (about 50 minutes of 44.1 kHz stereo).
+pub const MAX_AUDIO_SAMPLES: u64 = 268_435_456
+
+pub fn convert_error(message: str) -> ConvertError {
+    ConvertError { message: message.clone() }
+}
+
+/// Reads a whole regular file, refusing anything over `MAX_INPUT_BYTES`.
+pub fn read_input(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { ConvertError } {
+    try {
+        std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => fail convert_error(
+            "Failed to read file: ${path} (missing, unreadable, not a regular file, or larger than 256 MiB)",
+        )
+    }
+}
+
+/// Writes `bytes` to `path` like Rust's `File::create`: truncates in place, follows
+/// symbolic links, keeps an existing file's permissions, and fails on a read-only file.
+pub fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ConvertError } {
+    let fd = try {
+        std.sys.Fs.open(path, .Truncate)?
+    } catch {
+        std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${path}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${path}")
+    }
+}
+
+/// Prints a progress line to stderr when `verbose` is set.
+pub fn note(verbose: bool, line: str) needs { std.sys.Stdio } {
+    if verbose {
+        std.sys.Stdio.eprintln(line)
+    }
+}

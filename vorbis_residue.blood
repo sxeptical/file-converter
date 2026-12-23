@@ -1,0 +1,258 @@
+namespace file_converter.vorbis
+
+priv fn vb_zeros_f64(n: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity<f64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0.0f64)
+        i += 1u64
+    }
+    v
+}
+
+/// Decodes one residue bundle of `ch` vectors of spectral length `n_spectral`,
+/// returning them channel-major (vector j at j * n_spectral).
+/// `do_not_decode` marks vectors that are not coded.
+priv fn vb_decode_residue(
+    data: [u8],
+    mut b: VbBits,
+    res: VbResidue,
+    books: [VbCodebook],
+    ch: u64,
+    do_not_decode: [bool],
+    n_spectral: u64,
+) -> Vec<f64> fails { file_converter.ConvertError } {
+    let kind: u8 = res.kind
+    let partition_size: u64 = res.partition_size
+    if partition_size == 0u64 { fail vb_err("residue partition size is zero") }
+    let classwords: u64 = books[res.classbook].dimensions
+    if classwords == 0u64 { fail vb_err("residue classbook has zero dimensions") }
+    let class_count: u64 = res.classifications
+    if class_count == 0u64 { fail vb_err("residue has zero classifications") }
+    let ch_n: u64 = ch * n_spectral
+    if kind == 2u8 {
+        let out: Vec<f64> = vb_zeros_f64(ch_n)
+        let mut_all_skip: bool = true
+        let fi: u64 = 0u64
+        while fi < ch {
+            if !do_not_decode[fi] { mut_all_skip = false }
+            fi += 1u64
+        }
+        if mut_all_skip { return out }
+        let flat: Vec<f64> = vb_zeros_f64(ch_n)
+        let actual_size: u64 = ch_n
+        let limit_begin: u64 = if res.begin < actual_size { res.begin } else { actual_size }
+        let limit_end: u64 = if res.end < actual_size { res.end } else { actual_size }
+        if limit_end <= limit_begin {
+            // all zero
+        } else {
+            let n_to_read: u64 = limit_end - limit_begin
+            let parts: u64 = n_to_read / partition_size
+            if parts > 0u64 {
+                let cls_arr: Vec<u8> = vb_zeros_bytes(parts)
+                let scratch: Vec<f64> = []
+                let pass: u64 = 0u64
+                while pass < 8u64 && !b.eop {
+                    let partition_count: u64 = 0u64
+                    while partition_count < parts && !b.eop {
+                        if pass == 0u64 {
+                            let entry: i64 = vb_decode_entry(data, mut b, books[res.classbook])
+                            if entry < 0i64 || b.eop { break }
+                            vb_fill_classifications_at(
+                                mut cls_arr, 0u64, class_count, classwords, partition_count, parts, entry.to_u64(),
+                            )
+                        }
+                        let stop: u64 = if partition_count + classwords < parts {
+                            partition_count + classwords
+                        } else {
+                            parts
+                        }
+                        while partition_count < stop && !b.eop {
+                            let cls: u64 = cls_arr[partition_count].to_u64()
+                            let book_i: i32 = res.books[cls * 8u64 + pass]
+                            if book_i >= 0i32 {
+                                let bi: u64 = book_i.to_u64()
+                                let dim: u64 = books[bi].dimensions
+                                if dim == 0u64 || partition_size % dim != 0u64 {
+                                    fail vb_err("residue partition is not a multiple of codebook dimension")
+                                }
+                                let blocks: u64 = partition_size / dim
+                                let base: u64 = limit_begin + partition_count * partition_size
+                                let q: u64 = 0u64
+                                while q < blocks && !b.eop {
+                                    let ok: bool = vb_add_vq_dense(
+                                        data, mut b, books[bi], mut flat, base + q * dim, mut scratch,
+                                    )
+                                    if !ok { break }
+                                    q += 1u64
+                                }
+                            }
+                            partition_count += 1u64
+                        }
+                        if pass != 0u64 && partition_count >= stop && partition_count >= parts { break }
+                    }
+                    pass += 1u64
+                }
+            }
+        }
+        // Deinterleave the flat vector into channel-major output.
+        let i: u64 = 0u64
+        while i < n_spectral {
+            let j: u64 = 0u64
+            while j < ch {
+                out[j * n_spectral + i] = flat[i * ch + j]
+                j += 1u64
+            }
+            i += 1u64
+        }
+        return out
+    }
+    // Residue formats 0 and 1 produce one vector of n_spectral per channel.
+    let out: Vec<f64> = vb_zeros_f64(ch_n)
+    let actual_size: u64 = n_spectral
+    let limit_begin: u64 = if res.begin < actual_size { res.begin } else { actual_size }
+    let limit_end: u64 = if res.end < actual_size { res.end } else { actual_size }
+    if limit_end <= limit_begin { return out }
+    let n_to_read: u64 = limit_end - limit_begin
+    let parts: u64 = n_to_read / partition_size
+    if parts == 0u64 { return out }
+    let cls_arr: Vec<u8> = vb_zeros_bytes(ch * parts)
+    let scratch: Vec<f64> = []
+    let pass: u64 = 0u64
+    while pass < 8u64 && !b.eop {
+        let partition_count: u64 = 0u64
+        while partition_count < parts && !b.eop {
+            if pass == 0u64 {
+                let j: u64 = 0u64
+                while j < ch && !b.eop {
+                    if !do_not_decode[j] {
+                        let entry: i64 = vb_decode_entry(data, mut b, books[res.classbook])
+                        if entry < 0i64 || b.eop { break }
+                        vb_fill_classifications_at(
+                            mut cls_arr,
+                            j * parts,
+                            class_count,
+                            classwords,
+                            partition_count,
+                            parts,
+                            entry.to_u64(),
+                        )
+                    }
+                    j += 1u64
+                }
+            }
+            if b.eop { break }
+            let stop: u64 = if partition_count + classwords < parts {
+                partition_count + classwords
+            } else {
+                parts
+            }
+            while partition_count < stop && !b.eop {
+                let j: u64 = 0u64
+                while j < ch && !b.eop {
+                    if !do_not_decode[j] {
+                        let cls: u64 = cls_arr[j * parts + partition_count].to_u64()
+                        let book_i: i32 = res.books[cls * 8u64 + pass]
+                        if book_i >= 0i32 {
+                            let bi: u64 = book_i.to_u64()
+                            let dim: u64 = books[bi].dimensions
+                            if dim == 0u64 || partition_size % dim != 0u64 {
+                                fail vb_err("residue partition is not a multiple of codebook dimension")
+                            }
+                            let blocks: u64 = partition_size / dim
+                            let row_base: u64 = j * n_spectral
+                            let part_base: u64 = limit_begin + partition_count * partition_size
+                            if kind == 0u8 {
+                                let q: u64 = 0u64
+                                while q < blocks && !b.eop {
+                                    let ok: bool = vb_add_vq_strided(
+                                        data,
+                                        mut b,
+                                        books[bi],
+                                        mut out,
+                                        row_base + part_base + q,
+                                        blocks,
+                                        mut scratch,
+                                    )
+                                    if !ok { break }
+                                    q += 1u64
+                                }
+                            } else {
+                                let q: u64 = 0u64
+                                while q < blocks && !b.eop {
+                                    let ok: bool = vb_add_vq_dense(
+                                        data,
+                                        mut b,
+                                        books[bi],
+                                        mut out,
+                                        row_base + part_base + q * dim,
+                                        mut scratch,
+                                    )
+                                    if !ok { break }
+                                    q += 1u64
+                                }
+                            }
+                        }
+                    }
+                    j += 1u64
+                }
+                partition_count += 1u64
+            }
+            if pass != 0u64 && partition_count >= parts { break }
+        }
+        pass += 1u64
+    }
+    out
+}
+
+priv fn vb_zeros_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0u8)
+        i += 1u64
+    }
+    v
+}
+
+priv fn vb_fill_classifications_at(
+    mut dst: Vec<u8>,
+    row_offset: u64,
+    class_count: u64,
+    classwords: u64,
+    partition_count: u64,
+    parts: u64,
+    entry: u64,
+) {
+    let remaining: u64 = parts - partition_count
+    let limit: u64 = if classwords < remaining { classwords } else { remaining }
+    if class_count <= 1u64 { return }
+    // Powers of class_count that can contribute a nonzero digit for `entry`.
+    let pows: Vec<u64> = []
+    let max_pows: u64 = if classwords < 32u64 { classwords } else { 32u64 }
+    pows.push(1u64)
+    while pows.len() < max_pows {
+        let last: u64 = pows[pows.len() - 1u64]
+        if last > 1_048_576u64 / class_count {
+            pows.push(1_048_577u64)
+        } else {
+            pows.push(last * class_count)
+        }
+    }
+    let i: u64 = 0u64
+    while i < limit {
+        let power: u64 = classwords - 1u64 - i
+        let digit: u8 = if power >= pows.len() {
+            0u8
+        } else {
+            let pw: u64 = pows[power]
+            if pw > entry {
+                0u8
+            } else {
+                ((entry / pw) % class_count).to_u8()
+            }
+        }
+        dst[row_offset + partition_count + i] = digit
+        i += 1u64
+    }
+}

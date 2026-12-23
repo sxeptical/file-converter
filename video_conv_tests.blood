@@ -1,0 +1,21 @@
+namespace file_converter.video
+
+fn joined(to: file_converter.Format, crf: u32) -> str {
+    let args = ffmpeg_args("in.mp4", "-out", to, crf)
+    std.text.join(args, " ")
+}
+
+test "ffmpeg arguments per target" {
+    assert joined(.Webm, 18) == "-hide_banner -nostdin -nostats -loglevel error -y -i file:in.mp4 -c:v libvpx-vp9 -crf 18 -b:v 0 -c:a libopus file:-out"
+    assert joined(.Mkv, 23).contains("-c:v libx264 -crf 23 -preset medium -c:a aac -b:a 128k")
+    assert joined(.Avi, 23).contains("-c:v mpeg4 -q:v 5 -c:a mp3 -b:a 128k")
+}
+
+test "a path with spaces and shell characters stays one argument" {
+    let args = ffmpeg_args("a b;rm -rf $$x.mp4", "o.mkv", .Mkv, 23)
+    assert args.contains("file:a b;rm -rf $$x.mp4")
+}
+
+test "missing ffmpeg is reported" {
+    assert missing_ffmpeg_message().contains("brew install ffmpeg")
+}

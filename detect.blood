@@ -1,0 +1,70 @@
+namespace file_converter
+
+/// The extension of `path` as Rust's `Path::extension` answers it: none for a name
+/// with no dot or whose only dot leads it (`.png`).
+pub fn path_extension(path: str) -> Option<str> {
+    let n = path.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if path.byte(i) == '/' { start = i + 1 }
+    }
+    let dot: u64 = n
+    for i in start..n {
+        if path.byte(i) == '.' { dot = i }
+    }
+    if dot == n || dot == start { return .None }
+    let ext: str = path[dot + 1..n].clone()
+    .Some(ext)
+}
+
+fn starts_with_bytes(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Detects a format from a file header of at least 12 bytes.
+pub fn format_from_magic_bytes(bytes: [u8]) -> Option<Format> {
+    if bytes.len() < 12 { return .None }
+    if starts_with_bytes(bytes, b"\x89PNG\x0D\x0A\x1A\x0A") { return .Some(.Png) }
+    if starts_with_bytes(bytes, b"\xFF\xD8\xFF") { return .Some(.Jpeg) }
+    if starts_with_bytes(bytes, b"GIF8") { return .Some(.Gif) }
+    if starts_with_bytes(bytes, b"BM") { return .Some(.Bmp) }
+    if starts_with_bytes(bytes, b"II\x2A\x00") || starts_with_bytes(bytes, b"MM\x00\x2A") {
+        return .Some(.Tiff)
+    }
+    if starts_with_bytes(bytes, b"RIFF") {
+        let tail = bytes[8..12]
+        if starts_with_bytes(tail, b"WEBP") { return .Some(.WebP) }
+        if starts_with_bytes(tail, b"WAVE") { return .Some(.Wav) }
+    }
+    if starts_with_bytes(bytes, b"ID3") || starts_with_bytes(bytes, b"\xFF\xFB") || starts_with_bytes(bytes, b"\xFF\xF3") || starts_with_bytes(bytes, b"\xFF\xF2") {
+        return .Some(.Mp3)
+    }
+    if starts_with_bytes(bytes, b"fLaC") { return .Some(.Flac) }
+    if starts_with_bytes(bytes, b"OggS") { return .Some(.Ogg) }
+    if starts_with_bytes(bytes, b"%PDF") { return .Some(.Pdf) }
+    .None
+}
+
+/// Detects by extension first, then by the first 16 bytes.
+pub fn detect_format(path: str) -> Format needs { std.sys.Fs } fails { ConvertError } {
+    if path_extension(path) is .Some(ext) {
+        if format_from_extension(ext) is .Some(f) { return f }
+    }
+    let header: Vec<u8> = []
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        header = std.sys.Fs.read_exact_at(fd, 0, 16)?
+    } catch {
+        std.sys.IoError { .. } => fail convert_error("Failed to read file header: ${path}")
+    }
+    if header.len() < 16 {
+        fail convert_error("Failed to read file header: ${path}")
+    }
+    if format_from_magic_bytes(header) is .Some(f) { return f }
+    fail convert_error("Could not detect format for: ${path}")
+}

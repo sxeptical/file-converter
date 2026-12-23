@@ -1,13 +1,11 @@
-# Rust build artifacts
-/target
-
-# OS files
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/file_converter
+/file-convert
 .DS_Store
-Thumbs.db
-
-# Editor files
-*.swp
-*.swo
-*~
-.vscode/
-.idea/

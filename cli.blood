@@ -1,0 +1,201 @@
+namespace file_converter.cli
+
+pub struct ConvertCommand {
+    pub input: str
+    pub output: str
+    pub from: str
+    pub to: str
+    pub options: file_converter.ConvertOptions
+}
+
+pub enum Command {
+    Convert(ConvertCommand)
+    List
+    Help
+    Version
+}
+
+/// A usage mistake (exit status 2).
+pub struct UsageError {
+    pub message: str
+}
+
+pub const VERSION: str = "file-convert 0.2.0"
+
+pub fn help_text() -> str {
+    "A local CLI file converter for images, audio, documents, and video\n\nUsage:\n  file-convert                      Open the window\n  file-convert convert [OPTIONS] -i <PATH> -o <PATH>\n  file-convert list\n\nOptions for convert:\n  -i, --input <PATH>     Input file path\n  -o, --output <PATH>    Output file path\n  -f, --from <FMT>       Override input format (detected from extension by default)\n  -t, --to <FMT>         Override output format (detected from extension by default)\n  -q, --quality <0-100>  Image quality (JPEG)\n      --crf <VALUE>      Video CRF value (lower = better quality, default 23)\n  -v, --verbose          Verbose output\n\n  -h, --help             Print help\n  -V, --version          Print version\n\nUse 'file-convert list' to see all supported conversions.\n"
+}
+
+pub fn list_text() -> str {
+    let out = "Supported conversions:\n"
+    for c in file_converter.categories() {
+        out.push("\n${c.label()}:\n")
+        for p in file_converter.conversions_in(c) {
+            out.push("  ${p.from.label()} → ${p.to.label()}\n")
+        }
+    }
+    out
+}
+
+fn usage(message: str) -> UsageError {
+    UsageError { message: message.clone() }
+}
+
+fn parse_number(text: str, max: u64, flag: str) -> u64 fails { UsageError } {
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail usage("invalid value '${text}' for ${flag}")
+    }
+    if n > max {
+        fail usage("invalid value '${text}' for ${flag}: the largest is ${max}")
+    }
+    n
+}
+
+/// The long name of a `convert` flag that takes a value, or "" if `name` is none.
+fn long_name(name: str) -> str {
+    if name == "-i" || name == "--input" { return "--input" }
+    if name == "-o" || name == "--output" { return "--output" }
+    if name == "-f" || name == "--from" { return "--from" }
+    if name == "-t" || name == "--to" { return "--to" }
+    if name == "-q" || name == "--quality" { return "--quality" }
+    if name == "--crf" { return "--crf" }
+    ""
+}
+
+fn index_of_byte(s: str, b: u8) -> u64 {
+    for i in 0..s.len() {
+        if s.byte(i) == b { return i }
+    }
+    s.len()
+}
+
+fn parse_convert(args: Vec<str>) -> Command fails { UsageError } {
+    let input = ""
+    let output = ""
+    let from = ""
+    let to = ""
+    let quality: Option<u8> = .None
+    let crf: Option<u32> = .None
+    let verbose = false
+    let seen: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        i += 1
+        if arg == "-v" || arg == "--verbose" {
+            verbose = true
+            continue
+        }
+        if arg == "-h" || arg == "--help" { return .Help }
+        if arg.len() < 2 || arg.byte(0) != '-' {
+            fail usage("unexpected argument '${arg}'")
+        }
+        let name = ""
+        let value = ""
+        let attached = false
+        if arg.byte(1) == '-' {
+            let eq = index_of_byte(arg, '=')
+            name = arg[0..eq].clone()
+            if eq < arg.len() {
+                value = arg[eq + 1..].clone()
+                attached = true
+            }
+        } else {
+            if !arg.is_char_boundary(2) {
+                fail usage("unexpected argument '${arg}'")
+            }
+            name = arg[0..2].clone()
+            if name == "-v" {
+                verbose = true
+                let rest: str = arg[2..].clone()
+                name = "-${rest}"
+                if name.len() > 2 && name.is_char_boundary(2) {
+                    value = name[2..].clone()
+                    attached = true
+                    name = name[0..2].clone()
+                }
+            } else if arg.len() > 2 {
+                let start: u64 = 2
+                if arg.byte(2) == '=' { start = 3 }
+                value = arg[start..].clone()
+                attached = true
+            }
+        }
+        let long = long_name(name)
+        if long.is_empty() {
+            fail usage("unexpected argument '${arg}'")
+        }
+        if !attached {
+            if i >= args.len() {
+                fail usage("a value is required for '${long}'")
+            }
+            value = args[i].clone()
+            i += 1
+        }
+        if seen.contains(long) {
+            fail usage("the argument '${long}' cannot be used multiple times")
+        }
+        seen.push(long.clone())
+        if long == "--input" {
+            input = value.clone()
+        } else if long == "--output" {
+            output = value.clone()
+        } else if long == "--from" {
+            from = value.clone()
+        } else if long == "--to" {
+            to = value.clone()
+        } else if long == "--quality" {
+            quality = .Some(parse_number(value, 255, long)?.to_u8())
+        } else {
+            crf = .Some(parse_number(value, 4_294_967_295, long)?.to_u32())
+        }
+    }
+    if input.is_empty() { fail usage("the following required argument was not provided: --input <PATH>") }
+    if output.is_empty() { fail usage("the following required argument was not provided: --output <PATH>") }
+    .Convert(ConvertCommand {
+        input,
+        output,
+        from,
+        to,
+        options: file_converter.ConvertOptions { quality, crf, verbose },
+    })
+}
+
+/// Parses the arguments after the program name. `args` must not be empty.
+pub fn parse(args: Vec<str>) -> Command fails { UsageError } {
+    let first: str = args[0].clone()
+    if first == "-h" || first == "--help" || first == "help" { return .Help }
+    if first == "-V" || first == "--version" { return .Version }
+    if first == "list" {
+        if args.len() > 1 {
+            let extra: str = args[1].clone()
+            if extra == "-h" || extra == "--help" { return .Help }
+            fail usage("unexpected argument '${extra}'")
+        }
+        return .List
+    }
+    if first == "convert" { return parse_convert(args)? }
+    fail usage("unrecognized subcommand '${first}'")
+}
+
+/// The format named by `-f`/`-t`, or detected from `path` when the flag is absent.
+/// An output that doesn't exist yet is detected from its extension alone.
+fn resolve(flag: str, path: str, is_input: bool) -> file_converter.Format needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    if !flag.is_empty() {
+        if file_converter.format_from_extension(flag) is .Some(f) { return f }
+        fail file_converter.convert_error("Unknown format: '${flag}'")
+    }
+    if is_input { return file_converter.detect_format(path)? }
+    if file_converter.path_extension(path) is .Some(ext) {
+        if file_converter.format_from_extension(ext) is .Some(f) { return f }
+    }
+    fail file_converter.convert_error("Could not detect format for: ${path}")
+}
+
+pub fn run_convert(command: ConvertCommand) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { file_converter.ConvertError } {
+    let from = resolve(command.from, command.input, true)?
+    let to = resolve(command.to, command.output, false)?
+    file_converter.convert(command.input, command.output, from, to, command.options)?
+}

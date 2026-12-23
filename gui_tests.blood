@@ -1,0 +1,274 @@
+namespace file_converter.gui
+
+test "defaults match the original window state" {
+    let s = State {}
+    assert s.input_path == ""
+    assert s.output_path == ""
+    assert s.quality == 90u64
+    assert s.crf == 23u64
+    assert !s.converting
+    assert !s.show_about
+    assert s.detected_format.is_none()
+    assert s.valid_outputs.is_empty()
+    assert !can_convert(s)
+}
+
+fn ready_state() -> State {
+    let s = State {}
+    apply_detected(mut s, .Mp4)
+    s.input_path = "/tmp/clip.mp4"
+    s.output_path = "/tmp/clip.mkv"
+    s
+}
+
+test "can_convert requires input, output, detection, selection and idle" {
+    let empty = State {}
+    assert !can_convert(empty)
+    let s = ready_state()
+    assert can_convert(s)
+    s.output_path = ""
+    assert !can_convert(s)
+    s.output_path = "/tmp/clip.mkv"
+    s.converting = true
+    assert !can_convert(s)
+    s.converting = false
+    s.selected_output = .None
+    assert !can_convert(s)
+}
+
+test "detecting MP4 offers the other video formats and auto-selects MKV" {
+    let s = State {}
+    apply_detected(mut s, .Mp4)
+    assert s.detected_format is .Some(.Mp4)
+    assert s.valid_outputs == [.Mkv, .Webm, .Mov, .Avi]
+    assert s.selected_output is .Some(.Mkv)
+    assert s.status == "Detected: MP4 (Video)"
+}
+
+test "detection keeps a still-valid selection and rewrites the extension" {
+    let s = State { output_path: "/tmp/movie.mp4" }
+    apply_detected(mut s, .Mp4)
+    assert s.output_path == "/tmp/movie.mkv"
+    select_output(mut s, .Webm)
+    assert s.output_path == "/tmp/movie.webm"
+    apply_detected(mut s, .Mov)
+    assert s.selected_output is .Some(.Webm)
+    assert s.output_path == "/tmp/movie.webm"
+}
+
+test "failed detection clears format state" {
+    let s = ready_state()
+    apply_detect_failed(mut s, "nope")
+    assert s.detected_format.is_none()
+    assert s.valid_outputs.is_empty()
+    assert s.selected_output.is_none()
+    assert s.status == "Could not detect format: nope"
+}
+
+test "extension update handles bare names and dotfiles like Path::with_extension" {
+    let s = State { output_path: "out", selected_output: .Some(.Png) }
+    update_output_extension(mut s)
+    assert s.output_path == "out.png"
+    let d = State { output_path: "/tmp/.hidden", selected_output: .Some(.Jpeg) }
+    update_output_extension(mut d)
+    assert d.output_path == "/tmp/.hidden.jpg"
+    let e = State { output_path: "", selected_output: .Some(.Png) }
+    update_output_extension(mut e)
+    assert e.output_path == ""
+}
+
+test "save-dialog path adopts a valid format from its extension only" {
+    let s = ready_state()
+    apply_output_path(mut s, "/tmp/film.webm")
+    assert s.selected_output is .Some(.Webm)
+    assert s.output_path == "/tmp/film.webm"
+    apply_output_path(mut s, "/tmp/film.png")
+    assert s.selected_output is .Some(.Webm)
+    apply_output_path(mut s, "/tmp/film")
+    assert s.selected_output is .Some(.Webm)
+}
+
+test "typed input with a known extension detects without touching the file" {
+    let s = State {}
+    apply_typed_input(mut s, "/tmp/photo.PNG")
+    assert s.detected_format is .Some(.Png)
+    assert s.status == "Detected: PNG (Image)"
+    let u = State {}
+    apply_typed_input(mut u, "/tmp/noext")
+    assert u.detected_format.is_none()
+    assert u.status == ""
+}
+
+test "jobs carry quality for images and CRF for video only" {
+    let img = State {}
+    apply_detected(mut img, .Png)
+    img.input_path = "/tmp/a.png"
+    img.output_path = "/tmp/a.jpg"
+    let job = make_job(img)
+    assert job is .Some(j) && j.quality is .Some(90u8) && j.crf.is_none() && j.to == .Jpeg
+    let vid = ready_state()
+    let vjob = make_job(vid)
+    assert vjob is .Some(j) && j.crf is .Some(23u32) && j.quality.is_none()
+}
+
+test "begin_conversion queues the job and sets the converting status" {
+    let s = ready_state()
+    assert begin_conversion(mut s)
+    assert s.converting
+    assert s.status == "Converting..."
+    assert s.job is .Some(j) && j.output == "/tmp/clip.mkv"
+    assert !can_convert(s)
+    let blocked = State {}
+    assert !begin_conversion(mut blocked)
+}
+
+test "outcomes set the original status texts" {
+    let s = ready_state()
+    s.converting = true
+    apply_outcome(mut s, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "" })
+    assert !s.converting
+    assert s.status == "Conversion complete: /tmp/clip.mkv"
+    apply_outcome(mut s, ConvertOutcome { ok: false, output: "", error: "boom" })
+    assert s.status == "Error: boom"
+}
+
+test "status colours match the original" {
+    let s = State {}
+    assert status_color(s) == ui.Color.srgb(60u8, 180u8, 80u8, 1.0)
+    s.status = "Error: nope"
+    assert status_color(s) == ui.Color.srgb(220u8, 80u8, 80u8, 1.0)
+    s.converting = true
+    assert status_color(s) == ui.Color.srgb(100u8, 160u8, 255u8, 1.0)
+}
+
+test "slider messages clamp to their ranges" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .QualityChanged { value: 250.0 }, mut cmds)
+        assert s.quality == 100u64
+        update(mut s, .QualityChanged { value: -5.0 }, mut cmds)
+        assert s.quality == 0u64
+        update(mut s, .CrfChanged { value: 99.0 }, mut cmds)
+        assert s.crf == 51u64
+    }
+}
+
+fn on_for_scene(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, ui.desktop.Host } {
+    update(mut s, move m, mut c)
+    move c
+}
+
+fn click(mut w: ui.Scene<Msg>, mut app: State, mut sh: ui.Window, id: ui.Id) needs { std.sys.Fs, ui.desktop.Host } {
+    w.input_with(mut app, .Activate { id }, draw_state, on_for_scene)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, draw_state)
+}
+
+test "headless window draws the form and toggles the About dialog" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let w = ui.Scene.open<Msg>(256, 720.0, 520.0)
+        let sh = ui.Window.headless(.Dark)
+        let app = State {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, draw_state)
+        let root = ui.key("root")
+        assert w.a11y.speak(root.child("main").child("header").child("title")).contains("File Converter")
+        assert w.a11y.speak(root.child("main").child("body").child("input_row").child("input_label")).contains("Input:")
+        assert w.a11y.speak(root.child("main").child("body").child("output_row").child("output_label")).contains("Output:")
+        let app2 = State {}
+        click(mut w, mut app2, mut sh, root.child("main").child("header").child("about_btn"))
+        assert app2.show_about
+        let about_title = root.child("about_dialog").child("center").child("middle").child("panel").child("title")
+        assert w.a11y.speak(about_title).contains("About File Converter")
+        assert w.a11y.speak(root.child("about_dialog").child("center").child("middle").child("panel").child("about_title")).contains("File Converter v0.2.0")
+    }
+}
+
+fn make_clip(move path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=16x16:d=0.2", "-f", "lavfi", "-i", "sine=frequency=440:d=0.2", "-shortest", path] {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        let out = std.sys.run_bytes(cmd, 4194304u64)?
+        out.status is .Code(0)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn drive_headless_conversion(input: str, output: str) -> (str, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl } {
+    scope {
+        let ch: std.sync.Channel<ConvertJob> = std.sync.Channel.new<ConvertJob>(4u64)
+        let sink = ch.sink()
+        let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
+            std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
+        let worker = fork {
+            job_loop(ch, slot.share())
+        }
+        let w = ui.Scene.open<Msg>(256, 720.0, 520.0)
+        let sh = ui.Window.headless(.Dark)
+        let app = State {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, draw_state)
+        let root = ui.key("root")
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([input.clone()]))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(output.clone()))
+        click(mut w, mut app, mut sh, root.child("main").child("body").child("input_row").child("browse_input"))
+        click(mut w, mut app, mut sh, root.child("main").child("body").child("output_row").child("browse_output"))
+        click(mut w, mut app, mut sh, root.child("main").child("body").child("convert_row").child("convert_btn"))
+        clear_slot(slot)
+        let job_opt = take_pending_job(mut app)
+        match move job_opt {
+            .Some(job) => {
+                let _sent = sink.send(move job)
+            }
+            .None => {}
+        }
+        let tries: u64 = 0u64
+        while app.converting && tries < 200u64 {
+            poll_slot(mut app, slot)
+            if app.converting {
+                let slept = try {
+                    std.tasks.sleep(std.time.millis(50))?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false
+                }
+                if !slept {
+                    tries += 1u64
+                }
+            }
+            tries += 1u64
+        }
+        let status = app.status.clone()
+        sink.close()
+        let _joined = std.tasks.Task.join(move worker)
+        std.sync.Channel.release(move ch)
+        std.sync.Shared.release_mutex(move slot)
+        sink.release()
+        let exists = try { std.sys.Fs.exists(output)? } catch { std.sys.IoError { .. } => false }
+        (status, exists)
+    }
+}
+
+test "clicking through Browse, Save As and Convert converts mp4 to mkv" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = "/private/tmp/fc_gui_test"
+        let input = "${dir}/clip.mp4"
+        let output = "${dir}/clip.mkv"
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+        if !file_converter.video.ffmpeg_available() {
+            return
+        }
+        assert make_clip(input.clone())
+        let (status, exists) = drive_headless_conversion(input, output)
+        assert status == "Conversion complete: ${output}"
+        assert exists
+    }
+}

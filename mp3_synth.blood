@@ -1,0 +1,51 @@
+namespace file_converter.mp3
+
+/// Polyphase synthesis filterbank state (one 1024-value V buffer per channel).
+pub struct SynthState {
+    v0: [f64; 1024]
+    v1: [f64; 1024]
+}
+
+pub fn synth_state_new() -> SynthState {
+    SynthState { v0: [0.0; 1024], v1: [0.0; 1024] }
+}
+
+pub fn SynthState.synth(mut s: SynthState, ch: u8, sub: [f64], mut out: [f32; 32]) {
+    if ch == 0 {
+        synth_v(mut s.v0, sub, mut out)
+    } else {
+        synth_v(mut s.v1, sub, mut out)
+    }
+}
+
+/// One 32-subband block through the synthesis filterbank (clauses 2.4.3.2 and Figure 3-A.2).
+priv fn synth_v(mut v: [f64; 1024], sub: [f64], mut out: [f32; 32]) {
+    // Shifting: V[i] = V[i-64] for i = 1023 down to 64.
+    let i = 1023u64
+    while i >= 64 {
+        v[i] = v[i - 64]
+        i -= 1
+    }
+    // Matrixing: V[i] = sum_k N_ik * S_k, i = 0..63.
+    for ii in 0u64..64 {
+        let s: f64 = 0.0
+        let row = ii * 32
+        for k in 0u64..32 {
+            s += SYNTH_N[row + k] * sub[k]
+        }
+        v[ii] = s
+    }
+    // Build the 512-value vector U and window it by D into W.
+    for j in 0u64..32 {
+        let wsum: f64 = 0.0
+        for ii in 0u64..16 {
+            // U[g*64+j] = V[g*128+j]; U[g*64+32+j] = V[g*128+96+j], g=0..7.
+            // W index is j + 32*ii.
+            let g = ii / 2
+            let ui = ii * 32 + j
+            let vi = if (ii & 1) == 0 { g * 128 + j } else { g * 128 + 96 + j }
+            wsum += v[vi] * SYNTH_D[ui]
+        }
+        out[j] = wsum.to_f32()
+    }
+}

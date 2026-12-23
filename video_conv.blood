@@ -1,0 +1,145 @@
+namespace file_converter.video
+
+/// Longest stdout or stderr kept from ffmpeg.
+const CAPTURE_LIMIT: u64 = 4_194_304
+
+/// Keeps ffmpeg from reading a path as an option (`-x`) or a protocol (`http:`).
+fn file_argument(path: str) -> str {
+    "file:$path"
+}
+
+fn add(mut args: Vec<str>, value: str) {
+    args.push(value.clone())
+}
+
+fn add_h264(mut args: Vec<str>, crf: u32) {
+    add(mut args, "-c:v")
+    add(mut args, "libx264")
+    add(mut args, "-crf")
+    add(mut args, "$crf")
+    add(mut args, "-preset")
+    add(mut args, "medium")
+    add(mut args, "-c:a")
+    add(mut args, "aac")
+    add(mut args, "-b:a")
+    add(mut args, "128k")
+}
+
+fn succeeded(status: std.sys.Exit) -> bool {
+    status is .Code(0)
+}
+
+fn describe(status: std.sys.Exit) -> str {
+    match status {
+        .Code(code) => "with exit code $code",
+        .Signal(number) => "on signal $number",
+        .Unknown => "for an unknown reason",
+    }
+}
+
+/// The argument vector passed to ffmpeg; no shell is involved.
+pub fn ffmpeg_args(input: str, output: str, to: file_converter.Format, crf: u32) -> Vec<str> {
+    let args: Vec<str> = []
+    add(mut args, "-hide_banner")
+    add(mut args, "-nostdin")
+    add(mut args, "-nostats")
+    add(mut args, "-loglevel")
+    add(mut args, "error")
+    add(mut args, "-y")
+    add(mut args, "-i")
+    add(mut args, file_argument(input))
+    match to {
+        .Webm => {
+            add(mut args, "-c:v")
+            add(mut args, "libvpx-vp9")
+            add(mut args, "-crf")
+            add(mut args, "$crf")
+            add(mut args, "-b:v")
+            add(mut args, "0")
+            add(mut args, "-c:a")
+            add(mut args, "libopus")
+        }
+        .Mp4 | .Mkv | .Mov => add_h264(mut args, crf),
+        .Avi => {
+            add(mut args, "-c:v")
+            add(mut args, "mpeg4")
+            add(mut args, "-q:v")
+            add(mut args, "5")
+            add(mut args, "-c:a")
+            add(mut args, "mp3")
+            add(mut args, "-b:a")
+            add(mut args, "128k")
+        }
+        _ => (),
+    }
+    add(mut args, file_argument(output))
+    args
+}
+
+pub fn missing_ffmpeg_message() -> str {
+    "ffmpeg is not installed or not found on PATH.\nVideo conversion requires ffmpeg.\nInstall it with:\n  macOS:   brew install ffmpeg\n  Ubuntu:  sudo apt install ffmpeg\n  Windows: https://ffmpeg.org/download.html"
+}
+
+pub fn ffmpeg_available() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-version")
+    try {
+        let out = std.sys.run_bytes(cmd, CAPTURE_LIMIT)?
+        succeeded(out.status)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// The last five lines of ffmpeg's stderr.
+fn last_lines(data: [u8]) -> str {
+    let end = data.len()
+    while end > 0 && data[end - 1] == '\n' {
+        end -= 1
+    }
+    let start = end
+    let seen: u64 = 0
+    while start > 0 {
+        if data[start - 1] == '\n' {
+            seen += 1
+            if seen == 5 { break }
+        }
+        start -= 1
+    }
+    std.text.from_utf8_lossy(data[start..end])
+}
+
+pub fn convert_video(
+    input: str,
+    output: str,
+    from: file_converter.Format,
+    to: file_converter.Format,
+    crf: Option<u32>,
+    verbose: bool,
+) needs { std.sys.Stdio, std.sys.Process } fails { file_converter.ConvertError } {
+    if !ffmpeg_available() {
+        fail file_converter.convert_error(missing_ffmpeg_message())
+    }
+    file_converter.note(verbose, "Converting video: ${input} (${from.extension()} → ${to.extension()})")
+    let args = ffmpeg_args(input, output, to, crf ?? 23)
+    let cmd = std.sys.command("ffmpeg")
+    let shown = "Running: ffmpeg"
+    for a in args {
+        std.sys.arg(mut cmd, a)
+        shown.push(" ")
+        shown.push(a)
+    }
+    file_converter.note(verbose, shown)
+    let out = try {
+        std.sys.run_bytes(cmd, CAPTURE_LIMIT)?
+    } catch {
+        std.sys.IoError { .. } => fail file_converter.convert_error(
+            "Failed to execute ffmpeg. Is it installed?",
+        )
+    }
+    if !succeeded(out.status) {
+        let tail = last_lines(out.stderr.view_of())
+        fail file_converter.convert_error("ffmpeg failed ${describe(out.status)}:\n${tail}")
+    }
+    file_converter.note(verbose, "Successfully converted: ${output}")
+}

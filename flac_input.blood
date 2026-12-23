@@ -1,0 +1,64 @@
+namespace file_converter.audio
+
+/// Where the stream starts, after any leading ID3v2 tag and zero padding. The tag layout is from the
+/// ID3v2.4 specification: a 10-byte header holding a 28-bit "syncsafe" body size, and
+/// an optional 10-byte footer. Anything that is not a whole tag is not skipped.
+pub fn after_id3(data: [u8]) -> u64 {
+    if data.len() < 10 || !tag_is(data, 0, b"ID3") { return 0 }
+    let size: u64 = 0
+    for i in 6..10u64 {
+        if data[i] >= 0x80 { return 0 }
+        size = size * 128 + data[i].to_u64()
+    }
+    let at: u64 = 10 + size
+    if data[3] == 4 && (data[5] & 0x10) != 0 { at += 10 }
+    if at > data.len() { return 0 }
+    while at < data.len() && data[at] == 0 { at += 1 }
+    at
+}
+
+/// Decodes a native FLAC stream, with or without a leading ID3v2 tag, to interleaved
+/// f32 samples (signed N-bit values divided by 2^(N-1)).
+pub fn flac_input_decode(data: [u8]) -> file_converter.Audio fails { file_converter.ConvertError } {
+    let body = data[after_id3(data)..]
+    if !tag_is(body, 0, b"fLaC") { fail audio_err("flac: missing stream marker") }
+    let info = try {
+        file_converter.flac_native.probe(body)?
+    } catch {
+        _ => fail audio_err("flac: the stream header is malformed or truncated")
+    }
+    let fmt = info.format
+    let bits: u8 = fmt.bits_per_sample
+    let channels: u64 = fmt.channels.to_u64()
+    if channels == 0 || bits < 4 || bits > 32 {
+        fail audio_err("flac: unsupported channel count or sample size")
+    }
+    if info.samples_per_channel > file_converter.MAX_AUDIO_SAMPLES / channels {
+        fail audio_err("decoded audio exceeds the sample limit")
+    }
+    // The decoder returns little-endian PCM, each sample padded to whole bytes.
+    let width: u64 = (bits.to_u64() + 7) / 8
+    let audio = try {
+        file_converter.flac_native.decode(body, file_converter.MAX_AUDIO_SAMPLES * width)?
+    } catch {
+        _ => fail audio_err("flac: the audio data could not be decoded")
+    }
+    let count = audio.pcm_le.len() / width
+    if count > file_converter.MAX_AUDIO_SAMPLES {
+        fail audio_err("decoded audio exceeds the sample limit")
+    }
+    let full_scale: f32 = 1.0
+    for _ in 1..bits.to_u32() { full_scale = full_scale * 2.0 }
+    let unused: u32 = 32 - width.to_u32() * 8
+    let samples: Vec<f32> = Vec.with_capacity<f32>(count)
+    for n in 0..count {
+        let word: u32 = 0
+        for k in 0..width {
+            word = word | (audio.pcm_le[n * width + k].to_u32() << (8 * k.to_u32()))
+        }
+        // Shift up and back down to extend the sign.
+        let value: i32 = (word << unused).to_i32() >> unused.to_i32()
+        samples.push(value.to_f32() / full_scale)
+    }
+    file_converter.Audio { samples, rate: fmt.sample_rate, channels: fmt.channels.to_u32() }
+}

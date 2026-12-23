@@ -1,0 +1,369 @@
+namespace file_converter.vorbis
+
+priv fn vb_test_hex(s: str) -> Vec<u8> fails { file_converter.ConvertError } {
+    let b = std.bytes.Bytes.new()
+    try {
+        let _ = std.bytes.Bytes.push_hex_decoded(mut b, s)?
+    } catch {
+        std.Malformed { .. } => fail vb_err("invalid hex fixture")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn vb_test_wav_data_start(wav: [u8]) -> u64 {
+    let at: u64 = 12u64
+    let n = wav.len()
+    while at + 8u64 <= n {
+        if wav[at] == 'd' && wav[at + 1u64] == 'a' && wav[at + 2u64] == 't' && wav[at + 3u64] == 'a' {
+            if at + 8u64 + std.bytes.load_u32_le(wav, at + 4u64).to_u64() == n {
+                return at + 8u64
+            }
+        }
+        let ln: u64 = std.bytes.load_u32_le(wav, at + 4u64).to_u64()
+        if ln > n - at - 8u64 { return n }
+        at += 8u64 + ln
+    }
+    n
+}
+
+priv fn vb_test_pcm_within(actual: [u8], expected: [u8], tol: i32) -> bool {
+    if actual.len() != expected.len() { return false }
+    if actual.len() % 2u64 != 0u64 { return false }
+    let count = actual.len() / 2u64
+    let i: u64 = 0u64
+    while i < count {
+        let a: i32 = std.bytes.load_i16_le(actual, i * 2u64).to_i32()
+        let b: i32 = std.bytes.load_i16_le(expected, i * 2u64).to_i32()
+        let d: i32 = if a >= b { a - b } else { b - a }
+        if d > tol { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vb_test_err(data: [u8]) -> str {
+    try {
+        let _ = decode_ogg(data)?
+        ""
+    } catch {
+        file_converter.ConvertError { message } => message
+        }
+}
+
+priv fn vb_test_page(serial: u32, seq: u32, flags: u8, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("OggS")
+    b.push_byte(0u8)
+    b.push_byte(flags)
+    b.push_u64_le(0u64)
+    b.push_u32_le(serial)
+    b.push_u32_le(seq)
+    b.push_u32_le(0u32)
+    let segs: Vec<u8> = []
+    let rem: u64 = body.len()
+    while rem >= 255u64 {
+        segs.push(255u8)
+        rem -= 255u64
+    }
+    segs.push(rem.to_u8())
+    b.push_byte(segs.len().to_u8())
+    for s in segs { b.push_byte(s) }
+    for x in body { b.push_byte(x) }
+    let out = std.bytes.Bytes.into_vec(move b)
+    let crc: u32 = vb_ogg_crc(out.view_of(), 0u64, out.len(), 22u64)
+    out[22] = (crc & 0xffu32).to_u8()
+    out[23] = ((crc >> 8u32) & 0xffu32).to_u8()
+    out[24] = ((crc >> 16u32) & 0xffu32).to_u8()
+    out[25] = ((crc >> 24u32) & 0xffu32).to_u8()
+    out
+}
+
+priv fn vb_test_has_cont(data: [u8]) -> bool {
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos + 27u64 <= n {
+        if data[pos] != 'O' || data[pos + 1u64] != 'g' || data[pos + 2u64] != 'g' || data[pos + 3u64] != 'S' {
+            return false
+        }
+        if (data[pos + 5u64] & 1u8) != 0u8 { return true }
+        let ns: u64 = data[pos + 26u64].to_u64()
+        if pos + 27u64 + ns > n { return false }
+        let total: u64 = 0u64
+        let i: u64 = 0u64
+        while i < ns {
+            total += data[pos + 27u64 + i].to_u64()
+            i += 1u64
+        }
+        pos += 27u64 + ns + total
+    }
+    false
+}
+
+priv fn vb_test_page_end(data: [u8]) -> u64 {
+    if data.len() < 27u64 { return 0u64 }
+    let ns: u64 = data[26].to_u64()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ns {
+        total += data[27u64 + i].to_u64()
+        i += 1u64
+    }
+    27u64 + ns + total
+}
+priv const VB_TEST_BASIC_OGG: str = "4f676753000200000000000000000181000000000000a45a7edd011e01766f72626973000000000144ac000000000000000000000000000066014f676753000000000000000000000181000001000000b51a5189011003766f726269730000000000000000014f676753000000000000000000000181000002000000dbe0319a014905766f72626973014243560100020000000042435602000400008410420000c0800300408009100000000200000504000000008000000c0000000011000000000000000000000000204f676753000000000000000000000181000003000000d4976f6d0108ba593a49b09304034f676753000000000000000000000181000004000000502c6fc00108e26d4a829d24d8014f676753000000000000000000000181000005000000d8861eed01080a8212ec24c14e024f676753000000000000000000000181000006000000aa5bb765010832966227097692004f67675300040000000000000000018100000700000082cd2d3901085aaa3a49b0930403"
+priv const VB_TEST_BASIC_PCM: str = "7e0073ffad003dff5e0097ffbb00c4fe79002000fbff2c00f2ffecff3500a9ff720051ff0a01c1fd3801cfff950089feb400860099ff7d005c00e2ff28000b0009002500e9ffc8000fffaa0029ffa201baff4eff98006cff3e00cfff3d00bcff6b009bffd2007e00cefc160219fe55031cfe09008effe0000fffedffc9ffedffcffffdff97ff5a00b700b4fe42012dfd8300c80095ff2b00efff570095ffa40045ff25016efe980425fe6ffe17019ffbcc01b8000000380033fe9201bbfe3401d6fe1e01d1fe12006100a801f9fdf50481fe8fff64ff7c00aaff17007bff7b00f3fe020193fd5f00bf0643feec00d604cafe06fd9701d1fb360384feaa016ffe"
+
+test "vorbis fixture basic decodes to the reference PCM" {
+    let ogg = vb_test_hex(VB_TEST_BASIC_OGG)?
+    let audio = decode_ogg(ogg.view_of())?
+    assert audio.rate == 44100u32 && audio.channels == 1u32
+    assert audio.samples.len() == 128u64
+    let wav = file_converter.audio.wav_encode(audio)?
+    let data_start = vb_test_wav_data_start(wav.view_of())
+    assert wav.len() > data_start
+    let expected = vb_test_hex(VB_TEST_BASIC_PCM)?
+    assert vb_test_pcm_within(wav.view_of()[data_start..], expected.view_of(), 0i32)
+}
+priv const VB_TEST_PAGED_OGG: str = "4f67675300020000000000000000028100000000000086d39c17011e01766f72626973000000000144ac000000000000000000000000000066014f676753000000000000000000000281000001000000aea22db001ff03766f72626973f40100004142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4f6767530001000000000000000002810000020000006acc426701ff4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a4142434445464748494a4b4c4d4e4f505152535455565758595a41424344454f6767530001000000000000000002810000030000000c22278a01064600000000014f6767530000000000000000000002810000040000006b6c3deb014905766f72626973014243560100020000000042435602000400008410420000c0800300408009100000000200000504000000008000000c0000000011000000000000000000000000204f67675300000000000000000000028100000500000092813a770108ba593a49b09304034f676753000000000000000000000281000006000000ac5827d60108e26d4a829d24d8014f67675300000000000000000000028100000700000024f256fb01080a8212ec24c14e024f6767530000000000000000000002810000080000009888d867010832966227097692004f676753000400000000000000000281000009000000b01e423b01085aaa3a49b0930403"
+priv const VB_TEST_PAGED_PCM: str = "7e0073ffad003dff5e0097ffbb00c4fe79002000fbff2c00f2ffecff3500a9ff720051ff0a01c1fd3801cfff950089feb400860099ff7d005c00e2ff28000b0009002500e9ffc8000fffaa0029ffa201baff4eff98006cff3e00cfff3d00bcff6b009bffd2007e00cefc160219fe55031cfe09008effe0000fffedffc9ffedffcffffdff97ff5a00b700b4fe42012dfd8300c80095ff2b00efff570095ffa40045ff25016efe980425fe6ffe17019ffbcc01b8000000380033fe9201bbfe3401d6fe1e01d1fe12006100a801f9fdf50481fe8fff64ff7c00aaff17007bff7b00f3fe020193fd5f00bf0643feec00d604cafe06fd9701d1fb360384feaa016ffe"
+
+test "vorbis fixture paged decodes to the reference PCM" {
+    let ogg = vb_test_hex(VB_TEST_PAGED_OGG)?
+    let audio = decode_ogg(ogg.view_of())?
+    assert audio.rate == 44100u32 && audio.channels == 1u32
+    assert audio.samples.len() == 128u64
+    let wav = file_converter.audio.wav_encode(audio)?
+    let data_start = vb_test_wav_data_start(wav.view_of())
+    assert wav.len() > data_start
+    let expected = vb_test_hex(VB_TEST_PAGED_PCM)?
+    assert vb_test_pcm_within(wav.view_of()[data_start..], expected.view_of(), 0i32)
+}
+priv const VB_TEST_FLOOR0_OGG: str = "4f6767530002000000000000000003810000000000001ec7aeb3011e01766f72626973000000000244ac000000000000000000000000000066014f676753000000000000000000000381000001000000ad993e1b011003766f726269730000000000000000014f67675300000000000000000000038100000200000045a26530016605766f72626973024243560100020000000042435602000400008410420000c08003004080095068c84a008000008010420800000000000008b09000000000002040c40a088000810020000000000004003000000000440000002080000000000000000000024f676753000000000000000000000381000003000000049329f2010d2c6149270976926027097692604f6767530000000000000000000003810000040000002e26f144010d3ad929ec24c14e12ec24c14e124f6767530000000000000000000003810000050000004d67bd6f010d48456a829d24d849829d24d8494f6767530000000000000000000003810000060000003d494962010d56bd0a49b093043b49b093043b4f676753000400000000000000000381000007000000abef73f3010d64214b27097692602709769260"
+priv const VB_TEST_FLOOR0_PCM: str = "0180adf0018097fb01801dfd0180470501800907657e3d0eff7f510dff7fb014ff7f5dffff7fbb05ff7f13fcff7ff7ffff7f47f5ff7ffcfbff7fb1f1ff7f30fcff7f73f2ff7fca00ff7fa8f6ff7f6308ff7f29fcff7fea11ff7fdd00ff7f652eff7f9800ff7f3502120dadf801803b0801801bf70180391441ac21f5cc0a6f4ea0178449f60ce217f50b7026ad0399c05301018065f801805cf801802ae9ff7ff1eaff7f58f5ff7ff7f5ff7faffb1972d9fe01809e02018088040180860501802405ff7fb703ff7f8201ff7f95ffff7feafc01808ffd01801df801805a010180fe2f01803a06ff7fd012ff7f1cfeff7feb0aff7f26ee01809508018089a90180018001800180b4980180ff7f01800180ff7f0180ff7f0180ff7f0180ff7f0180ff7f0180ff7f0180018001800180018001800180018001800180018001800180ff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7f0180ff7f0180ff7f0180ff7f0180ff7f0180ff7f0180ff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7f0180ff7f0180ff7f0180ff7f0180ff7f0180018001800180ff7f0180ff7f0180ff7f0180ff7f0180ff7f0180ff7f0180018001800180018001800180018001800180018001800180ff7f0180ff7f0180ff7f0180ff7f0180ff7f0180ff7f018001800180018001800180ff7f0180ff7f0180ff7f0180ff7fff7f5d24"
+
+test "vorbis fixture floor0 decodes to the reference PCM" {
+    let ogg = vb_test_hex(VB_TEST_FLOOR0_OGG)?
+    let audio = decode_ogg(ogg.view_of())?
+    assert audio.rate == 44100u32 && audio.channels == 2u32
+    assert audio.samples.len() == 256u64
+    let wav = file_converter.audio.wav_encode(audio)?
+    let data_start = vb_test_wav_data_start(wav.view_of())
+    assert wav.len() > data_start
+    let expected = vb_test_hex(VB_TEST_FLOOR0_PCM)?
+    assert vb_test_pcm_within(wav.view_of()[data_start..], expected.view_of(), 1i32)
+}
+priv const VB_TEST_SUBMAP3_OGG: str = "4f676753000200000000000000000481000000000000c7ccaf92011e01766f72626973000000000344ac000000000000000000000000000066014f676753000000000000000000000481000001000000bec078e0011003766f726269730000000000000000014f67675300000000000000000000048100000200000090e05176019a05766f7262697304424356010002000000004243560100020000000042435602000400008410420000c08003004080095068c84a0080000080104208000008700000083011090d5909001000001042080100000000000001161200000802000005002040c40a088000014100000000000002003000000000844000000000000800c00000001010030000c00004000000000404000000000000024f676753000000000000000000000481000003000000e8001de40115ba59d2aaa02a92b0704c1e92b0704c9e24d849821d4f6767530000000000000000000004810000040000008025b7000115ba59d2aaa02a92b0704c1e92b0704c9e24d849821d4f676753000000000000000000000481000005000000f82939210115ba59d2aaa02a92b0704c1e92b0704c9e24d849821d4f676753000000000000000000000481000006000000703dab430115ba59d2aaa02a92b0704c1e92b0704c9e24d849821d4f676753000400000000000000000481000007000000aa3bdd830115ba59d2aaa02a92b0704c1e92b0704c9e24d849821d"
+priv const VB_TEST_SUBMAP3_PCM: str = "240008014b18c9ff40ff10132f000301ed17d1ff9efeed14dcff3c0157020300caffbe080a002a009606cbff5400241eebffd700cc1e1a00cdfe6fe8edffa6016600a9ff47fe8fc77b0000001c09e0ff9e0057ea0a00d2ffcd020a002e007daef0ff230005b83100d3ff6df0aaff9800afe8f800a7006bd17efff4fb27e6dfff1a036e00320046fdecf5a8002affbdec17fef904f41e350167fd561dd6feab014e1529016cfc6821dbfffd049c26a9ffc9fd0c162c00a801c81ac5ff04ff1214240008014b18c9ff40ff10132f000301ed17d1ff9efeed14dcff3c0157020300caffbe080a002a009606cbff5400241eebffd700cc1e1a00cdfe6fe8edffa6016600a9ff47fe8fc77b0000001c09e0ff9e0057ea0a00d2ffcd020a002e007daef0ff230005b83100d3ff6df0aaff9800afe8f800a7006bd17efff4fb27e6dfff1a036e00320046fdecf5a8002affbdec17fef904f41e350167fd561dd6feab014e1529016cfc6821dbfffd049c26a9ffc9fd0c162c00a801c81ac5ff04ff1214240008014b18c9ff40ff10132f000301ed17d1ff9efeed14dcff3c0157020300caffbe080a002a009606cbff5400241eebffd700cc1e1a00cdfe6fe8edffa6016600a9ff47fe8fc77b0000001c09e0ff9e0057ea0a00d2ffcd020a002e007daef0ff230005b83100d3ff6df0aaff9800afe8f800a7006bd17efff4fb27e6dfff1a036e00320046fdecf5a8002affbdec17fef904f41e350167fd561dd6feab014e1529016cfc6821dbfffd049c26a9ffc9fd0c162c00a801c81ac5ff04ff1214240008014b18c9ff40ff10132f000301ed17d1ff9efeed14dcff3c0157020300caffbe080a002a009606cbff5400241eebffd700cc1e1a00cdfe6fe8edffa6016600a9ff47fe8fc77b0000001c09e0ff9e0057ea0a00d2ffcd020a002e007daef0ff230005b83100d3ff6df0aaff9800afe8f800a7006bd17efff4fb27e6dfff1a036e00320046fdecf5a8002affbdec17fef904f41e350167fd561dd6feab014e1529016cfc6821dbfffd049c26a9ffc9fd0c162c00a801c81ac5ff04ff1214"
+
+test "vorbis fixture submap3 decodes to the reference PCM" {
+    let ogg = vb_test_hex(VB_TEST_SUBMAP3_OGG)?
+    let audio = decode_ogg(ogg.view_of())?
+    assert audio.rate == 44100u32 && audio.channels == 3u32
+    assert audio.samples.len() == 384u64
+    let wav = file_converter.audio.wav_encode(audio)?
+    let data_start = vb_test_wav_data_start(wav.view_of())
+    assert wav.len() > data_start
+    let expected = vb_test_hex(VB_TEST_SUBMAP3_PCM)?
+    assert vb_test_pcm_within(wav.view_of()[data_start..], expected.view_of(), 0i32)
+}
+priv const VB_TEST_MULTI_OGG: str = "4f676753000200000000000000000581000000000000edc8aa22011e01766f72626973000000000244ac000000000000000000000000000066014f67675300000000000000000000058100000100000032014fa9011003766f726269730000000000000000014f6767530000000000000000000005810000020000004aee0311016305766f72626973024243560200040000841002080d590900100000104208010000030e0000012640a1212b0100020000420821000070c0010060c0440600000001008002020000000040000006000002809900018100000000000000000000000000014f676753000000000000000000000581000003000000d9f96aee0117e231c663cce3bc9464c9e3bc9464c9936439ce936439064f676753000000000000000000000581000004000000527cf3350117f63dee7b4c49963cce4b49963cce6339ce936439ce93044f6767530000000000000000000005810000050000002bb82a6d01170a4a1694cce3bc9464c9e3bc9464c9936439ce936439064f67675300000000000000000000058100000600000059af808801171e563eac4c49963cce4b49963cce6339ce936439ce93044f676753000400000000000000000581000007000000314080c70117326266c4cce3bc9464c9e3bc9464c9936439ce93643906"
+priv const VB_TEST_MULTI_PCM: str = "62001600bcffddff7c003200ccff6dffccff2f00eeff24003d000300c6ff18006500ffffaeff2d00b300cbfff9ff3601f1fe150004002dff4c00b7006afff7fe80ffbeff5100dbff29006b00ab007bfe35fee6ff6100940093ffcaff21004d00ceffd4ff08004400f9ffc2ff3e00b70017ff00003800cbffa2ff16002900ecffaaff0c002300000094fff7ff060088007f00f1ffdeff9afff6ff360003009effceff500007006bff88ffa40091fff9fdff01830043ff4700dd0060001bffa0ff40fffdfe6800fe006eff2dff61ff24022a021200a0ff4cff8b004600d3ff96ff56004400dbff91ff290067008ffff0fe4c0123009eff1c009e001000afffeeff99001f00a3ffceffc3004000b5ff16ff9fff5000e5ff3d005c000d00afff2400a1000b0089ff46002501caffe9fffa0136fe2400f9ffb8fe72000a01fbfe5cfe22ff62ff8100caff4f008400050189fd28fdc2ff6700eb005effb4ff14006e00aeffd3ff0b006700f5ffb1ff630031018afe06003500a7ff73ff21001600ddff7cff1400320000004cfff9ff1d00e300cb00efffc9ff54ffefff5000ebff5dffb6ff5f00070024ff2fffd4006fffbefc2d03af0001ff8a004a01940084fe55ffbafe73fe9c007c0105ffe4fe1eff7603830347009effdefed9006300ddff62ff7f005c00d2ff54ff340090006cff4efe17020f0086ff3500f900140095ffe5ff"
+
+test "vorbis fixture multi decodes to the reference PCM" {
+    let ogg = vb_test_hex(VB_TEST_MULTI_OGG)?
+    let audio = decode_ogg(ogg.view_of())?
+    assert audio.rate == 44100u32 && audio.channels == 2u32
+    assert audio.samples.len() == 256u64
+    let wav = file_converter.audio.wav_encode(audio)?
+    let data_start = vb_test_wav_data_start(wav.view_of())
+    assert wav.len() > data_start
+    let expected = vb_test_hex(VB_TEST_MULTI_PCM)?
+    assert vb_test_pcm_within(wav.view_of()[data_start..], expected.view_of(), 0i32)
+}
+test "paged fixture spans continued Ogg pages and matches the basic stream" {
+    let paged = vb_test_hex(VB_TEST_PAGED_OGG)?
+    let basic = vb_test_hex(VB_TEST_BASIC_OGG)?
+    assert paged.len() > basic.len()
+    assert vb_test_has_cont(paged.view_of())
+    assert basic.len() == 383u64
+}
+test "Ogg pages reject bad capture, version, CRC, BOS and continuation" {
+    let empty: [u8] = []
+    assert vb_test_err(empty).contains("not an Ogg stream")
+    let junk: [u8] = [0u8; 40]
+    assert vb_test_err(junk).contains("capture pattern")
+    let opus_body: [u8] = [ 'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0, 0 ]
+    let page = vb_test_page(7u32, 0u32, 2u8, opus_body)
+    assert vb_test_err(page.view_of()).contains("Opus")
+    let badver = page.clone()
+    badver[4] = 1u8
+    assert vb_test_err(badver.view_of()).contains("version")
+    let page2 = vb_test_page(7u32, 1u32, 4u8, opus_body)
+    let pair: Vec<u8> = []
+    std.Vec.push_bytes(mut pair, page.view_of())
+    std.Vec.push_bytes(mut pair, page2.view_of())
+    let badcrc = pair.clone()
+    badcrc[page.len() - 1u64] ^= 1u8
+    assert vb_test_err(badcrc.view_of()).contains("CRC")
+    let nobos = vb_test_page(7u32, 0u32, 0u8, opus_body)
+    assert vb_test_err(nobos.view_of()).contains("beginning of stream")
+    let cont = vb_test_page(7u32, 0u32, 3u8, opus_body)
+    assert vb_test_err(cont.view_of()).contains("continued-page")
+    let flac_body: [u8] = [0x7fu8, 'F', 'L', 'A', 'C', 0u8]
+    assert vb_test_err(vb_test_page(8u32, 0u32, 2u8, flac_body).view_of()).contains("FLAC")
+    let theora_body: [u8] = [0x80u8, 't', 'h', 'e', 'o', 'r', 'a', 0u8]
+    assert vb_test_err(vb_test_page(9u32, 0u32, 2u8, theora_body).view_of()).contains("Theora")
+    let speex_body = std.bytes.of_str("Speex   ")
+    assert vb_test_err(vb_test_page(10u32, 0u32, 2u8, speex_body).view_of()).contains("Speex")
+    let other_body = std.bytes.of_str("not a known codec")
+    assert vb_test_err(vb_test_page(11u32, 0u32, 2u8, other_body).view_of()).contains("Unsupported Ogg codec")
+}
+
+test "Ogg chaining concatenates links and multiplexing selects Vorbis" {
+    let basic = vb_test_hex(VB_TEST_BASIC_OGG)?
+    let joined: Vec<u8> = []
+    std.Vec.push_bytes(mut joined, basic.view_of())
+    std.Vec.push_bytes(mut joined, basic.view_of())
+    let audio = decode_ogg(joined.view_of())?
+    assert audio.samples.len() == 256u64
+    let i: u64 = 0u64
+    while i < 128u64 {
+        assert audio.samples[i] == audio.samples[i + 128u64]
+        i += 1u64
+    }
+    // Multiplex an Opus BOS page after the Vorbis BOS page.
+    let first_len = vb_test_page_end(basic.view_of())
+    let opus_body: [u8] = [ 'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0, 0 ]
+    let opus_page = vb_test_page(0x9999u32, 0u32, 2u8, opus_body)
+    let mux: Vec<u8> = []
+    std.Vec.push_bytes(mut mux, basic.view_of()[0u64..first_len])
+    std.Vec.push_bytes(mut mux, opus_page.view_of())
+    std.Vec.push_bytes(mut mux, basic.view_of()[first_len..])
+    let mux_audio = decode_ogg(mux.view_of())?
+    assert mux_audio.samples.len() == 128u64
+    let wav = file_converter.audio.wav_encode(mux_audio)?
+    let start = vb_test_wav_data_start(wav.view_of())
+    let expected = vb_test_hex(VB_TEST_BASIC_PCM)?
+    assert vb_test_pcm_within(wav.view_of()[start..], expected.view_of(), 0i32)
+}
+
+test "truncated Vorbis headers and multiple Vorbis streams are refused" {
+    let basic = vb_test_hex(VB_TEST_BASIC_OGG)?
+    let first_len = vb_test_page_end(basic.view_of())
+    assert vb_test_err(basic.view_of()[0u64..first_len]).contains("missing Vorbis headers")
+    // A second Vorbis BOS in the same link is refused.
+    let second_bos = vb_test_page(0x8888u32, 0u32, 2u8, basic.view_of()[28u64..58u64])
+    let two: Vec<u8> = []
+    std.Vec.push_bytes(mut two, basic.view_of()[0u64..first_len])
+    std.Vec.push_bytes(mut two, second_bos.view_of())
+    std.Vec.push_bytes(mut two, basic.view_of()[first_len..])
+    assert vb_test_err(two.view_of()).contains("multiple multiplexed Vorbis streams")
+}
+
+test "Ogg CRC verifies generated page bytes" {
+    let body: [u8] = [1, 2, 3, 4, 5]
+    let page = vb_test_page(1u32, 0u32, 2u8, body)
+    let stored: u32 = std.bytes.load_u32_le(page.view_of(), 22u64)
+    assert stored == vb_ogg_crc(page.view_of(), 0u64, page.len(), 22u64)
+    assert stored != 0u32
+}
+
+test "Vorbis window shapes lap and hybrid slopes match the short window" {
+    let short = vb_make_window(64u64, false, true, true, 64u64)
+    assert short.len() == 64u64
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let a: f64 = short[i]
+        let b: f64 = short[i + 32u64]
+        let lap: f64 = a * a + b * b - 1.0f64
+        assert lap < 1e-12f64 && lap > -1e-12f64
+        i += 1u64
+    }
+    assert short[0] > 0.0f64 && short[0] < 0.001f64
+    assert short[31] > 0.999f64
+    let left_hyb = vb_make_window(128u64, true, false, true, 64u64)
+    let j: u64 = 0u64
+    while j < 16u64 {
+        assert left_hyb[j] == 0.0f64
+        j += 1u64
+    }
+    j = 0u64
+    while j < 32u64 {
+        let d: f64 = left_hyb[16u64 + j] - short[j]
+        assert d < 1e-12f64 && d > -1e-12f64
+        j += 1u64
+    }
+    j = 0u64
+    while j < 16u64 {
+        assert left_hyb[48u64 + j] == 1.0f64
+        j += 1u64
+    }
+    let right_hyb = vb_make_window(128u64, true, true, false, 64u64)
+    j = 0u64
+    while j < 16u64 {
+        assert right_hyb[64u64 + j] == 1.0f64
+        j += 1u64
+    }
+    j = 0u64
+    while j < 32u64 {
+        let d: f64 = right_hyb[80u64 + j] - short[32u64 + j]
+        assert d < 1e-12f64 && d > -1e-12f64
+        j += 1u64
+    }
+    j = 0u64
+    while j < 16u64 {
+        assert right_hyb[112u64 + j] == 0.0f64
+        j += 1u64
+    }
+}
+
+test "inverse MDCT matches the direct cosine sum" {
+    let tbl = vb_make_imdct(64u64)
+    let spec: Vec<f64> = []
+    let k: u64 = 0u64
+    while k < 32u64 {
+        spec.push(k.to_f64() * 0.125f64 - 1.75f64)
+        k += 1u64
+    }
+    let win: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < 64u64 {
+        win.push(1.0f64)
+        i += 1u64
+    }
+    let out = vb_imdct_windowed(spec.view_of(), tbl, win.view_of())
+    assert out.len() == 64u64
+    let t: u64 = 0u64
+    while t < 64u64 {
+        let sum: f64 = 0.0f64
+        k = 0u64
+        while k < 32u64 {
+            let ang: f64 = std.f64.PI / 32.0f64 * (t.to_f64() + 0.5f64 + 16.0f64) * (k.to_f64() + 0.5f64)
+            sum += spec[k] * std.f64.cos(ang)
+            k += 1u64
+        }
+        let d: f64 = out[t] - sum
+        assert d < 1e-9f64 && d > -1e-9f64
+        t += 1u64
+    }
+}
+
+test "floor1 dB table endpoints and render helpers follow the spec" {
+    assert VB_FLOOR1_INVERSE_DB[0] > 1.0649862e-7f64 && VB_FLOOR1_INVERSE_DB[0] < 1.0649864e-7f64
+    assert VB_FLOOR1_INVERSE_DB[255] == 1.0f64
+    let i: u64 = 1u64
+    while i < 256u64 {
+        assert VB_FLOOR1_INVERSE_DB[i] > VB_FLOOR1_INVERSE_DB[i - 1u64]
+        i += 1u64
+    }
+    assert vb_render_point(0i64, 0i64, 10i64, 100i64, 5i64) == 50i64
+    assert vb_render_point(0i64, 100i64, 10i64, 0i64, 5i64) == 50i64
+    let lev: Vec<i64> = []
+    let z: u64 = 0u64
+    while z < 11u64 {
+        lev.push(0i64)
+        z += 1u64
+    }
+    vb_render_line(0u64, 0i64, 10u64, 100i64, mut lev, 11u64)
+    assert lev[0] == 0i64 && lev[1] == 10i64 && lev[5] == 50i64 && lev[9] == 90i64
+}

@@ -1,0 +1,503 @@
+namespace file_converter.vorbis
+
+/// Global scale converting the inverse MDCT sum to Vorbis PCM amplitude.
+priv const VB_IMDCT_SCALE: f64 = 1.0f64
+
+/// Builds the Vorbis window of length `n` (blocksize), optionally hybrid.
+priv fn vb_make_window(n: u64, is_long: bool, prev_normal: bool, next_normal: bool, bs0: u64) -> Vec<f64> {
+    let left_start: u64 = if is_long && !prev_normal { n / 4u64 - bs0 / 4u64 } else { 0u64 }
+    let left_end: u64 = if is_long && !prev_normal { n / 4u64 + bs0 / 4u64 } else { n / 2u64 }
+    let left_n: u64 = if is_long && !prev_normal { bs0 / 2u64 } else { n / 2u64 }
+    let right_start: u64 = if is_long && !next_normal { n * 3u64 / 4u64 - bs0 / 4u64 } else { n / 2u64 }
+    let right_end: u64 = if is_long && !next_normal { n * 3u64 / 4u64 + bs0 / 4u64 } else { n }
+    let right_n: u64 = if is_long && !next_normal { bs0 / 2u64 } else { n / 2u64 }
+    let half_pi: f64 = std.f64.HALF_PI
+    let w: Vec<f64> = Vec.with_capacity<f64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let val: f64 = if i < left_start || i >= right_end {
+            0.0f64
+        } else if i < left_end {
+            let pos: f64 = (i - left_start).to_f64() + 0.5f64
+            let phase: f64 = pos / left_n.to_f64() * half_pi
+            let s: f64 = std.f64.sin(phase)
+            std.f64.sin(half_pi * s * s)
+        } else if i < right_start {
+            1.0f64
+        } else {
+            let pos: f64 = (i - right_start).to_f64() + 0.5f64
+            let phase: f64 = pos / right_n.to_f64() * half_pi + half_pi
+            let s: f64 = std.f64.sin(phase)
+            std.f64.sin(half_pi * s * s)
+        }
+        w.push(val)
+        i += 1u64
+    }
+    w
+}
+
+priv struct VbImdct {
+    nspec: u64
+    l: u64
+    root_re: Vec<f64>
+    root_im: Vec<f64>
+    pre_re: Vec<f64>
+    pre_im: Vec<f64>
+    post_re: Vec<f64>
+    post_im: Vec<f64>
+    brev: Vec<u32>
+}
+
+/// Precomputes the twiddle factors for a blocksize (2 * nspec) MDCT.
+priv fn vb_make_imdct(bs: u64) -> VbImdct {
+    let nspec: u64 = bs / 2u64
+    let l: u64 = bs
+    let root_re: Vec<f64> = Vec.with_capacity<f64>(l / 2u64)
+    let root_im: Vec<f64> = Vec.with_capacity<f64>(l / 2u64)
+    let k: u64 = 0u64
+    while k < l / 2u64 {
+        let ang: f64 = std.f64.TAU * k.to_f64() / l.to_f64()
+        root_re.push(std.f64.cos(ang))
+        root_im.push(std.f64.sin(ang))
+        k += 1u64
+    }
+    let pre_re: Vec<f64> = Vec.with_capacity<f64>(nspec)
+    let pre_im: Vec<f64> = Vec.with_capacity<f64>(nspec)
+    k = 0u64
+    while k < nspec {
+        let ang: f64 = std.f64.PI * k.to_f64() / 2.0f64 + std.f64.PI * k.to_f64() / l.to_f64()
+        pre_re.push(std.f64.cos(ang))
+        pre_im.push(std.f64.sin(ang))
+        k += 1u64
+    }
+    let post_re: Vec<f64> = Vec.with_capacity<f64>(l)
+    let post_im: Vec<f64> = Vec.with_capacity<f64>(l)
+    let pi4: f64 = std.f64.PI / 4.0f64
+    let pi4n: f64 = std.f64.PI / (2.0f64 * l.to_f64())
+    let t: u64 = 0u64
+    while t < l {
+        let ang: f64 = std.f64.PI * t.to_f64() / l.to_f64() + pi4 + pi4n
+        post_re.push(std.f64.cos(ang))
+        post_im.push(std.f64.sin(ang))
+        t += 1u64
+    }
+    let bits: u64 = vb_ilog(l - 1u64)
+    let brev: Vec<u32> = Vec.with_capacity<u32>(l)
+    let i: u64 = 0u64
+    while i < l {
+        let x: u64 = i
+        let rev: u64 = 0u64
+        let b: u64 = 0u64
+        while b < bits {
+            rev = (rev << 1u64) | (x >> b & 1u64)
+            b += 1u64
+        }
+        brev.push(rev.to_u32())
+        i += 1u64
+    }
+    VbImdct { nspec, l, root_re, root_im, pre_re, pre_im, post_re, post_im, brev }
+}
+
+/// Inverse MDCT plus windowing: `spec` has nspec values, result has 2*nspec.
+priv fn vb_imdct_windowed(spec: [f64], tbl: VbImdct, win: [f64]) -> Vec<f64> {
+    let l: u64 = tbl.l
+    let nspec: u64 = tbl.nspec
+    let re: Vec<f64> = vb_zeros_f64(l)
+    let im: Vec<f64> = vb_zeros_f64(l)
+    let k: u64 = 0u64
+    while k < nspec {
+        let x: f64 = spec[k]
+        re[k] = x * tbl.pre_re[k]
+        im[k] = x * tbl.pre_im[k]
+        k += 1u64
+    }
+    let i: u64 = 0u64
+    while i < l {
+        let j: u64 = tbl.brev[i].to_u64()
+        if i < j {
+            let tr: f64 = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti: f64 = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+        i += 1u64
+    }
+    let length: u64 = 2u64
+    while length <= l {
+        let half: u64 = length / 2u64
+        let step: u64 = l / length
+        let start: u64 = 0u64
+        while start < l {
+            let j: u64 = 0u64
+            while j < half {
+                let wr: f64 = tbl.root_re[j * step]
+                let wi: f64 = tbl.root_im[j * step]
+                let i0: u64 = start + j
+                let i1: u64 = i0 + half
+                let ur: f64 = re[i0]
+                let ui: f64 = im[i0]
+                let vr: f64 = re[i1] * wr - im[i1] * wi
+                let vi: f64 = re[i1] * wi + im[i1] * wr
+                re[i0] = ur + vr
+                im[i0] = ui + vi
+                re[i1] = ur - vr
+                im[i1] = ui - vi
+                j += 1u64
+            }
+            start += length
+        }
+        length <<= 1u64
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(l)
+    let t: u64 = 0u64
+    while t < l {
+        let yr: f64 = re[t] * tbl.post_re[t] - im[t] * tbl.post_im[t]
+        out.push(yr * VB_IMDCT_SCALE * win[t])
+        t += 1u64
+    }
+    out
+}
+
+/// Decodes one complete Vorbis logical stream (three headers followed by
+/// audio packets) into interleaved f32 samples.
+priv fn vb_decode_stream(packets: [Vec<u8>]) -> file_converter.Audio fails { file_converter.ConvertError } {
+    if packets.len() < 3u64 { fail vb_err("stream is missing Vorbis headers") }
+    let id_packet: [u8] = packets[0].view_of()
+    let (channels_u32, rate_u32, bs0, bs1) = vb_parse_identification(id_packet)?
+    let comment_packet: [u8] = packets[1].view_of()
+    if !vb_header_matches(comment_packet, 3u8) {
+        fail vb_err("stream is missing the comment header")
+    }
+    let _comment_ok: bool = vb_comment_valid(comment_packet)
+    let setup_packet: [u8] = packets[2].view_of()
+    let setup = vb_parse_setup(setup_packet, channels_u32, rate_u32, bs0, bs1)?
+    let channels: u64 = channels_u32.to_u64()
+    // Vorbis coded channel order mapped to WAV/conventional channel order
+    // (FL, FR, FC, LFE, RL, RR, RC, SL, SR restricted to the channels present).
+    let output_order: Vec<u64> = Vec.with_capacity<u64>(channels)
+    if channels == 3u64 {
+        output_order.push(0u64)
+        output_order.push(2u64)
+        output_order.push(1u64)
+    } else if channels == 5u64 {
+        output_order.push(0u64)
+        output_order.push(2u64)
+        output_order.push(1u64)
+        output_order.push(3u64)
+        output_order.push(4u64)
+    } else if channels == 6u64 {
+        output_order.push(0u64)
+        output_order.push(2u64)
+        output_order.push(1u64)
+        output_order.push(5u64)
+        output_order.push(3u64)
+        output_order.push(4u64)
+    } else if channels == 7u64 {
+        output_order.push(0u64)
+        output_order.push(2u64)
+        output_order.push(1u64)
+        output_order.push(6u64)
+        output_order.push(5u64)
+        output_order.push(3u64)
+        output_order.push(4u64)
+    } else if channels == 8u64 {
+        output_order.push(0u64)
+        output_order.push(2u64)
+        output_order.push(1u64)
+        output_order.push(7u64)
+        output_order.push(5u64)
+        output_order.push(6u64)
+        output_order.push(3u64)
+        output_order.push(4u64)
+    } else {
+        let ci0: u64 = 0u64
+        while ci0 < channels {
+            output_order.push(ci0)
+            ci0 += 1u64
+        }
+    }
+    let out_pos: Vec<u64> = vb_zeros_u64(channels)
+    let opi: u64 = 0u64
+    while opi < output_order.len() {
+        out_pos[output_order[opi]] = opi
+        opi += 1u64
+    }
+    let half_max: u64 = bs1 / 2u64
+    // Precomputed windows: short block plus the four long-block shapes.
+    let win_short: Vec<f64> = vb_make_window(bs0, false, true, true, bs0)
+    let win_long_00: Vec<f64> = vb_make_window(bs1, true, false, false, bs0)
+    let win_long_01: Vec<f64> = vb_make_window(bs1, true, false, true, bs0)
+    let win_long_10: Vec<f64> = vb_make_window(bs1, true, true, false, bs0)
+    let win_long_11: Vec<f64> = vb_make_window(bs1, true, true, true, bs0)
+    let imdct_short: VbImdct = vb_make_imdct(bs0)
+    let imdct_long: VbImdct = vb_make_imdct(bs1)
+    let samples: Vec<f32> = Vec.with_capacity<f32>(channels * 1024u64)
+    // Previous frame's windowed right half, one row per channel.
+    let prev_right: Vec<f64> = vb_zeros_f64(channels * half_max)
+    let prev_n: u64 = 0u64
+    let prev_valid: bool = false
+    let pi: u64 = 3u64
+    while pi < packets.len() {
+        let data: [u8] = packets[pi].view_of()
+        pi += 1u64
+        let b = vb_bits_new(data)
+        let ptype: u64 = vb_read_bit(data, mut b)
+        if b.eop || ptype != 0u64 { continue }
+        let mode_bits: u64 = vb_ilog(setup.modes.len() - 1u64)
+        let mode_num: u64 = vb_read_bits(data, mut b, mode_bits)
+        if b.eop { continue }
+        if mode_num >= setup.modes.len() { fail vb_err("invalid mode number in audio packet") }
+        let mode = setup.modes[mode_num]
+        let mapping = setup.mappings[mode.mapping.to_u64()]
+        let is_long: bool = mode.blockflag
+        let n: u64 = if is_long { bs1 } else { bs0 }
+        let half: u64 = n / 2u64
+        let mut_prev_normal: bool = true
+        let mut_next_normal: bool = true
+        if is_long {
+            mut_prev_normal = vb_read_bit(data, mut b) != 0u64
+            mut_next_normal = vb_read_bit(data, mut b) != 0u64
+            if b.eop { continue }
+        }
+        let prev_normal: bool = mut_prev_normal
+        let next_normal: bool = mut_next_normal
+        // Floor decode in channel order.
+        let floor_curves: Vec<f64> = vb_zeros_f64(channels * half)
+        let no_residue: Vec<bool> = Vec.with_capacity<bool>(channels)
+        let ch_i: u64 = 0u64
+        while ch_i < channels {
+            no_residue.push(true)
+            ch_i += 1u64
+        }
+        let floor_eop: bool = false
+        let ch: u64 = 0u64
+        while ch < channels && !b.eop {
+            let submap: u64 = mapping.mux[ch].to_u64()
+            let floor_num: u64 = mapping.submap_floor[submap].to_u64()
+            let fl = setup.floors[floor_num]
+            let decoded: VbFloorDecoded = if fl.kind == 0u8 {
+                vb_decode_floor0(data, mut b, fl, setup.books.view_of(), half)?
+            } else {
+                vb_decode_floor1(data, mut b, fl, setup.books.view_of(), half)
+            }
+            if b.eop {
+                floor_eop = true
+                break
+            }
+            no_residue[ch] = !decoded.used
+            let base: u64 = ch * half
+            let k: u64 = 0u64
+            while k < half {
+                floor_curves[base + k] = decoded.curve[k]
+                k += 1u64
+            }
+            ch += 1u64
+        }
+        let spectrum: Vec<f64> = vb_zeros_f64(channels * half)
+        if !floor_eop && !b.eop {
+            // Nonzero vector propagate across coupling pairs.
+            let steps: u64 = mapping.coupling_mag.len()
+            let si: u64 = 0u64
+            while si < steps {
+                let mag: u64 = mapping.coupling_mag[si].to_u64()
+                let ang: u64 = mapping.coupling_angle[si].to_u64()
+                if !no_residue[mag] || !no_residue[ang] {
+                    no_residue[mag] = false
+                    no_residue[ang] = false
+                }
+                si += 1u64
+            }
+            // Residue decode in submap order.
+            let residues: Vec<f64> = vb_zeros_f64(channels * half)
+            let sm: u64 = 0u64
+            while sm < mapping.submaps {
+                let sub_ch: Vec<u64> = []
+                let flags: Vec<bool> = []
+                let cj: u64 = 0u64
+                while cj < channels {
+                    if mapping.mux[cj].to_u64() == sm {
+                        sub_ch.push(cj)
+                        flags.push(no_residue[cj])
+                    }
+                    cj += 1u64
+                }
+                let sc: u64 = sub_ch.len()
+                if sc > 0u64 {
+                    let rnum: u64 = mapping.submap_residue[sm].to_u64()
+                    let res = setup.residues[rnum]
+                    let decoded_res: Vec<f64> = vb_decode_residue(
+                        data, mut b, res, setup.books.view_of(), sc, flags.view_of(), half,
+                    )?
+                    let j: u64 = 0u64
+                    while j < sc {
+                        let dst_ch: u64 = sub_ch[j]
+                        let base: u64 = dst_ch * half
+                        let src: u64 = j * half
+                        let k: u64 = 0u64
+                        while k < half {
+                            residues[base + k] = decoded_res[src + k]
+                            k += 1u64
+                        }
+                        j += 1u64
+                    }
+                }
+                sm += 1u64
+            }
+            // Inverse coupling, steps in reverse order.
+            let inv_i: u64 = steps
+            while inv_i > 0u64 {
+                inv_i -= 1u64
+                let mag: u64 = mapping.coupling_mag[inv_i].to_u64()
+                let ang: u64 = mapping.coupling_angle[inv_i].to_u64()
+                let mbase: u64 = mag * half
+                let abase: u64 = ang * half
+                let k: u64 = 0u64
+                while k < half {
+                    let m: f64 = residues[mbase + k]
+                    let a: f64 = residues[abase + k]
+                    let new_m: f64 = m
+                    let new_a: f64 = a
+                    if m > 0.0f64 {
+                        if a > 0.0f64 {
+                            new_a = m - a
+                        } else {
+                            new_a = m
+                            new_m = m + a
+                        }
+                    } else if a > 0.0f64 {
+                        new_a = m + a
+                    } else {
+                        new_a = m
+                        new_m = m - a
+                    }
+                    residues[mbase + k] = new_m
+                    residues[abase + k] = new_a
+                    k += 1u64
+                }
+            }
+            // Dot product of floor curve and residue spectrum.
+            let total: u64 = channels * half
+            let idx: u64 = 0u64
+            while idx < total {
+                spectrum[idx] = floor_curves[idx] * residues[idx]
+                idx += 1u64
+            }
+        }
+        // Window + IMDCT per channel, then overlap-add across frames.
+        let win: [f64] = if is_long {
+            if prev_normal {
+                if next_normal { win_long_11.view_of() } else { win_long_10.view_of() }
+            } else {
+                if next_normal { win_long_01.view_of() } else { win_long_00.view_of() }
+            }
+        } else {
+            win_short.view_of()
+        }
+        let out_len: u64 = if prev_valid { prev_n / 4u64 + n / 4u64 } else { 0u64 }
+        if prev_valid && out_len * channels > file_converter.MAX_AUDIO_SAMPLES - samples.len() {
+            fail file_converter.convert_error("decoded audio exceeds the sample limit")
+        }
+        let frame: Vec<f32> = vb_zeros_f32(out_len * channels)
+        let start_off: i64 = prev_n.to_i64() / 4i64 - n.to_i64() / 4i64
+        let prev_half: u64 = prev_n / 2u64
+        let ch2: u64 = 0u64
+        while ch2 < channels {
+            let spec: [f64] = spectrum[ch2 * half..ch2 * half + half]
+            let has_sig: bool = false
+            let sk: u64 = 0u64
+            while sk < half {
+                if spectrum[ch2 * half + sk] != 0.0f64 {
+                    has_sig = true
+                    break
+                }
+                sk += 1u64
+            }
+            if !has_sig {
+                // Zero spectrum: the overlap-add only emits the stored previous
+                // right half; the new right half becomes zero.
+                if prev_valid {
+                    let o: u64 = 0u64
+                    while o < out_len {
+                        let mut_v: f64 = if o < prev_half {
+                            prev_right[ch2 * half_max + o]
+                        } else {
+                            0.0f64
+                        }
+                        frame[o * channels + out_pos[ch2]] = mut_v.to_f32()
+                        o += 1u64
+                    }
+                }
+                let zr: u64 = 0u64
+                while zr < half {
+                    prev_right[ch2 * half_max + zr] = 0.0f64
+                    zr += 1u64
+                }
+                ch2 += 1u64
+                continue
+            }
+            let cur: Vec<f64> = if is_long {
+                vb_imdct_windowed(spec, imdct_long, win)
+            } else {
+                vb_imdct_windowed(spec, imdct_short, win)
+            }
+            if prev_valid {
+                let o: u64 = 0u64
+                while o < out_len {
+                    let mut_v: f64 = 0.0f64
+                    if o < prev_half {
+                        mut_v += prev_right[ch2 * half_max + o]
+                    }
+                    let ci: i64 = o.to_i64() - start_off
+                    if ci >= 0i64 && ci < n.to_i64() {
+                        mut_v += cur[ci.to_u64()]
+                    }
+                    frame[o * channels + out_pos[ch2]] = mut_v.to_f32()
+                    o += 1u64
+                }
+            }
+            // Save this frame's windowed right half for the next overlap.
+            let rh: u64 = 0u64
+            while rh < half {
+                prev_right[ch2 * half_max + rh] = cur[half + rh]
+                rh += 1u64
+            }
+            ch2 += 1u64
+        }
+        if prev_valid {
+            let si2: u64 = 0u64
+            while si2 < frame.len() {
+                samples.push(frame[si2])
+                si2 += 1u64
+            }
+        }
+        prev_n = n
+        prev_valid = true
+    }
+    file_converter.Audio {
+        samples,
+        rate: rate_u32,
+        channels: channels_u32,
+    }
+}
+
+priv fn vb_zeros_u64(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0u64)
+        i += 1u64
+    }
+    v
+}
+
+priv fn vb_zeros_f32(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0.0f32)
+        i += 1u64
+    }
+    v
+}

@@ -1,0 +1,72 @@
+namespace file_converter
+
+test "extensions map to formats" {
+    let names = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif", "wav", "mp3", "flac", "ogg", "aiff", "md", "html", "htm", "txt", "pdf", "csv", "json", "tsv", "mp4", "mkv", "webm", "mov", "avi"]
+    let formats: Vec<Format> = [.Png, .Jpeg, .Jpeg, .WebP, .Bmp, .Gif, .Tiff, .Tiff, .Wav, .Mp3, .Flac, .Ogg, .Aiff, .Markdown, .Html, .Html, .Text, .Pdf, .Csv, .Json, .Tsv, .Mp4, .Mkv, .Webm, .Mov, .Avi]
+    for i in 0..formats.len() {
+        assert format_from_extension(names[i]) is .Some(f) && f == formats[i]
+    }
+    assert format_from_extension("xyz").is_none()
+    assert format_from_extension("PNG").is_some()
+}
+
+test "formats map to extensions and categories" {
+    assert Format.Jpeg.extension() == "jpg"
+    assert Format.Markdown.extension() == "md"
+    assert Format.Png.category() == Category.Image
+    assert Format.Mp3.category() == Category.Audio
+    assert Format.Markdown.category() == Category.Document
+    assert Format.Mp4.category() == Category.Video
+}
+
+test "every category lists conversions" {
+    assert conversions_in(.Image).len() == 30
+    assert conversions_in(.Audio).len() == 5
+    assert conversions_in(.Document).len() == 9
+    assert conversions_in(.Video).len() == 20
+}
+
+fn header(prefix: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..16u64 {
+        if i < prefix.len() { v.push(prefix[i]) } else { v.push(0) }
+    }
+    v
+}
+
+fn magic(prefix: [u8]) -> Option<Format> {
+    let v = header(prefix)
+    format_from_magic_bytes(v)
+}
+
+test "magic bytes" {
+    assert magic(b"\x89PNG\x0D\x0A\x1A\x0A") is .Some(.Png)
+    assert magic(b"\xFF\xD8\xFF\xE0") is .Some(.Jpeg)
+    assert magic(b"GIF89a") is .Some(.Gif)
+    assert magic(b"BM") is .Some(.Bmp)
+    assert magic(b"ID3") is .Some(.Mp3)
+    assert magic(b"fLaC") is .Some(.Flac)
+    assert magic(b"OggS") is .Some(.Ogg)
+    assert magic(b"%PDF-1.4") is .Some(.Pdf)
+    assert magic(b"RIFF\x00\x00\x00\x00WAVE") is .Some(.Wav)
+    assert magic(b"RIFF\x00\x00\x00\x00WEBP") is .Some(.WebP)
+    assert magic(b"MM\x00\x2A") is .Some(.Tiff)
+    assert magic(b"\x00").is_none()
+    assert format_from_magic_bytes(b"\x89PNG").is_none()
+}
+
+test "path extensions follow Path::extension" {
+    assert path_extension("a/b.PNG") is .Some(e) && e == "PNG"
+    assert path_extension(".png").is_none()
+    assert path_extension("a.d/file").is_none()
+    assert path_extension("x.tar.gz") is .Some(e) && e == "gz"
+}
+
+test "convert refuses same and cross-category formats" {
+    provide { std.sys.Host } {
+        let same = try { convert("a", "b", .Wav, .Wav, ConvertOptions {})?; "" } catch { ConvertError { message } => message }
+        assert same == "Input and output formats are the same (WAV). Nothing to convert."
+        let cross = try { convert("a", "b", .Png, .Wav, ConvertOptions {})?; "" } catch { ConvertError { message } => message }
+        assert cross.starts_with("Cannot convert between different categories")
+    }
+}

@@ -1,0 +1,317 @@
+namespace file_converter.vorbis
+
+/// Codec classification from an Ogg logical stream's first packet.
+/// 0 = not yet identified, 1 = Vorbis, 2 = Opus, 3 = FLAC, 4 = Theora,
+/// 5 = Speex, 6 = Skeleton, 7 = other.
+priv struct OggStream {
+    serial: u32
+    link: u64
+    codec: u8
+    bos_order: u64
+    eos_order: u64
+    has_eos: bool
+    first_packet_seen: bool
+    packets: Vec<Vec<u8>>
+    cur: Vec<u8>
+    ongoing: bool
+    last_seq: u32
+    has_page: bool
+}
+
+priv struct OggDemux {
+    streams: Vec<OggStream>
+    link_count: u64
+}
+
+priv const OGG_MAX_IDENT_PACKET: u64 = 1_048_576u64
+priv const OGG_MAX_VORBIS_PACKET: u64 = 16_777_216u64
+priv const OGG_MAX_STREAMS: u64 = 4096u64
+priv const OGG_MAX_PACKETS: u64 = 1_000_000u64
+
+priv fn vb_ogg_crc_table() -> [u32; 256] {
+    let t: [u32; 256] = [0u32; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let crc: u32 = i.to_u32() << 24u32
+        let b: u64 = 0u64
+        while b < 8u64 {
+            if (crc & 0x8000_0000u32) != 0u32 {
+                crc = (crc << 1u32) ^ 0x04c1_1db7u32
+            } else {
+                crc = crc << 1u32
+            }
+            b += 1u64
+        }
+        t[i] = crc
+        i += 1u64
+    }
+    t
+}
+
+priv const OGG_CRC_TABLE: [u32; 256] = vb_ogg_crc_table()
+
+/// Ogg CRC-32 over data[start..end), treating the four CRC bytes as zero.
+priv fn vb_ogg_crc(data: [u8], start: u64, end: u64, crc_at: u64) -> u32 {
+    let crc: u32 = 0u32
+    let i: u64 = start
+    while i < end {
+        let b: u32 = if i >= crc_at && i < crc_at + 4u64 {
+            0u32
+        } else {
+            data[i].to_u32()
+        }
+        let idx: u64 = (((crc >> 24u32) ^ b) & 0xffu32).to_u64()
+        crc = (crc << 8u32) ^ OGG_CRC_TABLE[idx]
+        i += 1u64
+    }
+    crc
+}
+
+priv fn vb_starts_with(data: [u8], at: u64, prefix: [u8]) -> bool {
+    if at > data.len() || data.len() - at < prefix.len() { return false }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if data[at + i] != prefix[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Identifies the codec from the first Ogg packet bytes.
+priv fn vb_identify_codec(pkt: [u8]) -> u8 {
+    if pkt.len() >= 7u64 && pkt[0] == 1u8 && vb_starts_with(pkt, 1u64, b"vorbis") {
+        return 1u8
+    }
+    if vb_starts_with(pkt, 0u64, b"OpusHead") { return 2u8 }
+    if pkt.len() >= 5u64 && pkt[0] == 0x7fu8 && vb_starts_with(pkt, 1u64, b"FLAC") {
+        return 3u8
+    }
+    if pkt.len() >= 7u64 && pkt[0] == 0x80u8 && vb_starts_with(pkt, 1u64, b"theora") {
+        return 4u8
+    }
+    if vb_starts_with(pkt, 0u64, b"Speex   ") { return 5u8 }
+    if vb_starts_with(pkt, 0u64, b"fishead") || vb_starts_with(pkt, 0u64, b"fisbone") {
+        return 6u8
+    }
+    7u8
+}
+
+/// Demultiplexes an Ogg physical bitstream into logical streams identified by
+/// serial number, validating page framing, CRC, continuation and sequence.
+priv fn vb_demux_ogg(data: [u8]) -> OggDemux fails { file_converter.ConvertError } {
+    if data.len() < 27u64 { fail vb_err("not an Ogg stream (truncated page header)") }
+    let streams: Vec<OggStream> = []
+    let active: Map<u32, u64> = Map.new()
+    let total_packets: u64 = 0u64
+    let pos: u64 = 0u64
+    let page_index: u64 = 0u64
+    let current_link: u64 = 0u64
+    let have_link: bool = false
+    let group_data_started: bool = false
+    let n: u64 = data.len()
+    while pos + 27u64 <= n {
+        if !vb_starts_with(data, pos, b"OggS") {
+            fail vb_err("invalid Ogg capture pattern")
+        }
+        let version: u8 = data[pos + 4u64]
+        if version != 0u8 { fail vb_err("invalid Ogg page version") }
+        let flags: u8 = data[pos + 5u64]
+        if (flags & 0xf8u8) != 0u8 { fail vb_err("reserved Ogg page flags set") }
+        let serial: u32 = data[pos + 14u64].to_u32()
+            | (data[pos + 15u64].to_u32() << 8u32)
+            | (data[pos + 16u64].to_u32() << 16u32)
+            | (data[pos + 17u64].to_u32() << 24u32)
+        let seq: u32 = data[pos + 18u64].to_u32()
+            | (data[pos + 19u64].to_u32() << 8u32)
+            | (data[pos + 20u64].to_u32() << 16u32)
+            | (data[pos + 21u64].to_u32() << 24u32)
+        let stored_crc: u32 = data[pos + 22u64].to_u32()
+            | (data[pos + 23u64].to_u32() << 8u32)
+            | (data[pos + 24u64].to_u32() << 16u32)
+            | (data[pos + 25u64].to_u32() << 24u32)
+        let ns: u64 = data[pos + 26u64].to_u64()
+        let header_end: u64 = pos + 27u64 + ns
+        if header_end > n { break }
+        let body_start: u64 = header_end
+        let seg_total: u64 = 0u64
+        let si: u64 = 0u64
+        while si < ns {
+            seg_total += data[pos + 27u64 + si].to_u64()
+            si += 1u64
+        }
+        let page_end: u64 = body_start + seg_total
+        if page_end > n { break }
+        let computed: u32 = vb_ogg_crc(data, pos, page_end, pos + 22u64)
+        if computed != stored_crc {
+            if page_end == n {
+                // Tolerate a damaged trailing page the way a streaming reader does.
+                break
+            }
+            fail vb_err("Ogg page CRC mismatch")
+        }
+        let is_bos: bool = (flags & 0x02u8) != 0u8
+        let is_cont: bool = (flags & 0x01u8) != 0u8
+        let is_eos: bool = (flags & 0x04u8) != 0u8
+        // Locate an open logical stream with this serial, or open a new one.
+        let found: i64 = -1i64
+        if active.lookup(serial) is .Some(found_idx) {
+            found = found_idx.to_i64()
+        }
+        let idx: u64 = 0u64
+        if is_bos {
+            if found >= 0i64 {
+                if !streams[found.to_u64()].has_eos {
+                    fail vb_err("duplicate Ogg beginning-of-stream page")
+                }
+            }
+            if streams.len() >= OGG_MAX_STREAMS {
+                fail vb_err("Ogg stream has too many logical streams")
+            }
+            if have_link {
+                let all_eos: bool = true
+                let q: u64 = 0u64
+                while q < streams.len() {
+                    if streams[q].link == current_link && !streams[q].has_eos { all_eos = false }
+                    q += 1u64
+                }
+                if all_eos {
+                    current_link += 1u64
+                    group_data_started = false
+                } else if group_data_started {
+                    fail vb_err("new Ogg logical stream begins after data pages in the same group")
+                }
+            } else {
+                have_link = true
+            }
+            streams.push(OggStream {
+                serial,
+                link: current_link,
+                codec: 0u8,
+                bos_order: page_index,
+                eos_order: 0u64,
+                has_eos: false,
+                first_packet_seen: false,
+                packets: [],
+                cur: [],
+                ongoing: false,
+                last_seq: seq,
+                has_page: false,
+            })
+            idx = streams.len() - 1u64
+            active.insert(serial, idx)
+        } else {
+            if found < 0i64 { fail vb_err("Ogg page is not marked as beginning of stream") }
+            idx = found.to_u64()
+            if streams[idx].has_eos { fail vb_err("Ogg page follows end of stream") }
+            group_data_started = true
+        }
+        if streams[idx].has_page {
+            let expected: u32 = streams[idx].last_seq.wrapping_add(1u32)
+            if seq != expected { fail vb_err("Ogg page sequence gap") }
+        }
+        streams[idx].last_seq = seq
+        streams[idx].has_page = true
+        if is_cont != streams[idx].ongoing {
+            if is_cont {
+                fail vb_err("Ogg continued-page flag without a partial packet")
+            }
+            fail vb_err("Ogg page missing continuation flag for a partial packet")
+        }
+        let body_at: u64 = body_start
+        let seg_i: u64 = 0u64
+        while seg_i < ns {
+            let l: u64 = data[pos + 27u64 + seg_i].to_u64()
+            let codec_now: u8 = streams[idx].codec
+            let want_bytes: bool = codec_now == 0u8 || codec_now == 1u8 || codec_now == 3u8
+            if l > 0u64 && want_bytes {
+                let limit: u64 = if codec_now == 0u8 { OGG_MAX_IDENT_PACKET } else { OGG_MAX_VORBIS_PACKET }
+                if l > limit - streams[idx].cur.len() {
+                    fail vb_err("Ogg packet exceeds the size limit")
+                }
+                let chunk: [u8] = data[body_at..body_at + l]
+                std.Vec.push_bytes(mut streams[idx].cur, chunk)
+            }
+            body_at += l
+            if l < 255u64 {
+                // Packet ends here.
+                if !streams[idx].first_packet_seen {
+                    streams[idx].first_packet_seen = true
+                    let codec: u8 = vb_identify_codec(streams[idx].cur.view_of())
+                    streams[idx].codec = codec
+                    if codec == 1u8 || codec == 3u8 {
+                        if total_packets >= OGG_MAX_PACKETS {
+                            fail vb_err("Ogg stream has too many packets")
+                        }
+                        total_packets += 1u64
+                        let pkt: Vec<u8> = std.mem.take(mut streams[idx].cur)
+                        streams[idx].packets.push(pkt)
+                    } else {
+                        streams[idx].cur.clear()
+                    }
+                } else if streams[idx].codec == 1u8 || streams[idx].codec == 3u8 {
+                    if total_packets >= OGG_MAX_PACKETS {
+                        fail vb_err("Ogg stream has too many packets")
+                    }
+                    total_packets += 1u64
+                    let pkt: Vec<u8> = std.mem.take(mut streams[idx].cur)
+                    streams[idx].packets.push(pkt)
+                } else {
+                    if streams[idx].cur.len() > 0u64 { streams[idx].cur.clear() }
+                }
+                streams[idx].ongoing = false
+            } else {
+                streams[idx].ongoing = true
+            }
+            seg_i += 1u64
+        }
+        if is_eos {
+            if streams[idx].ongoing {
+                fail vb_err("Ogg end-of-stream page ends inside a packet")
+            }
+            streams[idx].has_eos = true
+            streams[idx].eos_order = page_index
+        }
+        pos = page_end
+        page_index += 1u64
+    }
+    if streams.len() == 0u64 { fail vb_err("Ogg stream has no logical streams") }
+    let max_link: u64 = 0u64
+    let s: u64 = 0u64
+    while s < streams.len() {
+        if streams[s].link > max_link { max_link = streams[s].link }
+        s += 1u64
+    }
+    OggDemux { streams, link_count: max_link + 1u64 }
+}
+
+/// A clear user-facing error for a non-Vorbis Ogg logical stream.
+priv fn vb_unsupported_codec(codec: u8) -> file_converter.ConvertError {
+    if codec == 2u8 {
+        return file_converter.convert_error(
+            "Ogg Opus audio is not supported; only Ogg Vorbis audio can be decoded to WAV",
+        )
+    }
+    if codec == 3u8 {
+        return file_converter.convert_error(
+            "Chained Ogg FLAC audio is not supported",
+        )
+    }
+    if codec == 4u8 {
+        return file_converter.convert_error(
+            "Ogg Theora video is not supported; only Ogg Vorbis audio can be decoded to WAV",
+        )
+    }
+    if codec == 5u8 {
+        return file_converter.convert_error(
+            "Ogg Speex audio is not supported; only Ogg Vorbis audio can be decoded to WAV",
+        )
+    }
+    if codec == 6u8 {
+        return file_converter.convert_error(
+            "Ogg Skeleton metadata stream has no Vorbis audio to decode",
+        )
+    }
+    file_converter.convert_error(
+        "Unsupported Ogg codec; only Ogg Vorbis audio can be decoded to WAV",
+    )
+}

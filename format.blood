@@ -1,0 +1,245 @@
+namespace file_converter
+
+/// Supported file formats.
+@derive(Copy, Eq)
+pub enum Format {
+    Png
+    Jpeg
+    WebP
+    Bmp
+    Gif
+    Tiff
+    Wav
+    Mp3
+    Flac
+    Ogg
+    Aiff
+    Markdown
+    Html
+    Text
+    Pdf
+    Csv
+    Json
+    Tsv
+    Mp4
+    Mkv
+    Webm
+    Mov
+    Avi
+}
+
+/// Format categories.
+@derive(Copy, Eq)
+pub enum Category {
+    Image
+    Audio
+    Document
+    Video
+}
+
+/// One supported conversion.
+@derive(Copy, Eq)
+pub struct Pair {
+    pub from: Format
+    pub to: Format
+}
+
+pub fn Format.category(f: Format) -> Category {
+    match f {
+        .Png | .Jpeg | .WebP | .Bmp | .Gif | .Tiff => .Image,
+        .Wav | .Mp3 | .Flac | .Ogg | .Aiff => .Audio,
+        .Markdown | .Html | .Text | .Pdf | .Csv | .Json | .Tsv => .Document,
+        .Mp4 | .Mkv | .Webm | .Mov | .Avi => .Video,
+    }
+}
+
+/// The display name, as the original prints it.
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .Png => "PNG",
+        .Jpeg => "JPEG",
+        .WebP => "WEBP",
+        .Bmp => "BMP",
+        .Gif => "GIF",
+        .Tiff => "TIFF",
+        .Wav => "WAV",
+        .Mp3 => "MP3",
+        .Flac => "FLAC",
+        .Ogg => "OGG",
+        .Aiff => "AIFF",
+        .Markdown => "Markdown",
+        .Html => "HTML",
+        .Text => "Text",
+        .Pdf => "PDF",
+        .Csv => "CSV",
+        .Json => "JSON",
+        .Tsv => "TSV",
+        .Mp4 => "MP4",
+        .Mkv => "MKV",
+        .Webm => "WebM",
+        .Mov => "MOV",
+        .Avi => "AVI",
+    }
+}
+
+pub fn Category.label(c: Category) -> str {
+    match c {
+        .Image => "Image",
+        .Audio => "Audio",
+        .Document => "Document",
+        .Video => "Video",
+    }
+}
+
+/// The default file extension.
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Png => "png",
+        .Jpeg => "jpg",
+        .WebP => "webp",
+        .Bmp => "bmp",
+        .Gif => "gif",
+        .Tiff => "tiff",
+        .Wav => "wav",
+        .Mp3 => "mp3",
+        .Flac => "flac",
+        .Ogg => "ogg",
+        .Aiff => "aiff",
+        .Markdown => "md",
+        .Html => "html",
+        .Text => "txt",
+        .Pdf => "pdf",
+        .Csv => "csv",
+        .Json => "json",
+        .Tsv => "tsv",
+        .Mp4 => "mp4",
+        .Mkv => "mkv",
+        .Webm => "webm",
+        .Mov => "mov",
+        .Avi => "avi",
+    }
+}
+
+fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Looks up a format from an extension or format name, ignoring ASCII case.
+pub fn format_from_extension(ext: str) -> Option<Format> {
+    let e = lower_ascii(ext)
+    if e == "png" { return .Some(.Png) }
+    if e == "jpg" || e == "jpeg" { return .Some(.Jpeg) }
+    if e == "webp" { return .Some(.WebP) }
+    if e == "bmp" { return .Some(.Bmp) }
+    if e == "gif" { return .Some(.Gif) }
+    if e == "tiff" || e == "tif" { return .Some(.Tiff) }
+    if e == "wav" { return .Some(.Wav) }
+    if e == "mp3" { return .Some(.Mp3) }
+    if e == "flac" { return .Some(.Flac) }
+    if e == "ogg" { return .Some(.Ogg) }
+    if e == "aiff" || e == "aif" { return .Some(.Aiff) }
+    if e == "md" || e == "markdown" { return .Some(.Markdown) }
+    if e == "html" || e == "htm" { return .Some(.Html) }
+    if e == "txt" || e == "text" { return .Some(.Text) }
+    if e == "pdf" { return .Some(.Pdf) }
+    if e == "csv" { return .Some(.Csv) }
+    if e == "json" { return .Some(.Json) }
+    if e == "tsv" { return .Some(.Tsv) }
+    if e == "mp4" { return .Some(.Mp4) }
+    if e == "mkv" { return .Some(.Mkv) }
+    if e == "webm" { return .Some(.Webm) }
+    if e == "mov" { return .Some(.Mov) }
+    if e == "avi" { return .Some(.Avi) }
+    .None
+}
+
+fn image_formats() -> Vec<Format> {
+    let v: Vec<Format> = []
+    v.push(.Png)
+    v.push(.Jpeg)
+    v.push(.WebP)
+    v.push(.Bmp)
+    v.push(.Gif)
+    v.push(.Tiff)
+    v
+}
+
+fn video_formats() -> Vec<Format> {
+    let v: Vec<Format> = []
+    v.push(.Mp4)
+    v.push(.Mkv)
+    v.push(.Webm)
+    v.push(.Mov)
+    v.push(.Avi)
+    v
+}
+
+fn push_all_pairs(mut out: Vec<Pair>, formats: Vec<Format>) {
+    for from in formats {
+        for to in formats {
+            if from != to {
+                out.push(Pair { from, to })
+            }
+        }
+    }
+}
+
+/// The conversion registry for one category, in the original's order. Audio lists
+/// WAV to WAV although `convert` refuses same-format conversions, as the original does.
+pub fn conversions_in(c: Category) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    match c {
+        .Image => push_all_pairs(mut out, image_formats()),
+        .Audio => {
+            out.push(Pair { from: .Mp3, to: .Wav })
+            out.push(Pair { from: .Flac, to: .Wav })
+            out.push(Pair { from: .Ogg, to: .Wav })
+            out.push(Pair { from: .Aiff, to: .Wav })
+            out.push(Pair { from: .Wav, to: .Wav })
+        }
+        .Document => {
+            out.push(Pair { from: .Markdown, to: .Html })
+            out.push(Pair { from: .Markdown, to: .Pdf })
+            out.push(Pair { from: .Html, to: .Pdf })
+            out.push(Pair { from: .Html, to: .Text })
+            out.push(Pair { from: .Text, to: .Html })
+            out.push(Pair { from: .Text, to: .Pdf })
+            out.push(Pair { from: .Csv, to: .Json })
+            out.push(Pair { from: .Csv, to: .Tsv })
+            out.push(Pair { from: .Json, to: .Csv })
+        }
+        .Video => push_all_pairs(mut out, video_formats()),
+    }
+    out
+}
+
+pub fn categories() -> Vec<Category> {
+    let v: Vec<Category> = []
+    v.push(.Image)
+    v.push(.Audio)
+    v.push(.Document)
+    v.push(.Video)
+    v
+}
+
+/// The output formats offered for `input`.
+pub fn valid_output_formats(input: Format) -> Vec<Format> {
+    let out: Vec<Format> = []
+    for c in categories() {
+        for p in conversions_in(c) {
+            if p.from == input {
+                out.push(p.to)
+            }
+        }
+    }
+    out
+}

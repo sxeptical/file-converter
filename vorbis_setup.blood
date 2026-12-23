@@ -1,0 +1,482 @@
+namespace file_converter.vorbis
+
+priv struct VbFloor {
+    kind: u8
+    // Floor 0 fields
+    order: u64 = 0
+    rate: u64 = 0
+    bark_map_size: u64 = 0
+    amplitude_bits: u64 = 0
+    amplitude_offset: f64 = 0.0
+    books: Vec<u8> = []
+    // Floor 1 fields
+    partitions: u64 = 0
+    partition_class: Vec<u8> = []
+    class_dims: Vec<u8> = []
+    class_subs: Vec<u8> = []
+    class_master: Vec<i32> = []
+    subclass_books: Vec<i32> = []
+    multiplier: u64 = 0
+    rangebits: u64 = 0
+    x_list: Vec<u64> = []
+    values: u64 = 0
+}
+
+priv struct VbResidue {
+    kind: u8
+    begin: u64
+    end: u64
+    partition_size: u64
+    classifications: u64
+    classbook: u64
+    cascade: Vec<u8>
+    books: Vec<i32>
+}
+
+priv struct VbMapping {
+    submaps: u64
+    coupling_mag: Vec<u8>
+    coupling_angle: Vec<u8>
+    mux: Vec<u8>
+    submap_floor: Vec<u8>
+    submap_residue: Vec<u8>
+}
+
+@derive(Copy)
+priv struct VbMode {
+    blockflag: bool
+    mapping: u8
+}
+
+priv struct VbSetup {
+    channels: u32
+    rate: u32
+    bs0: u64
+    bs1: u64
+    books: Vec<VbCodebook>
+    floors: Vec<VbFloor>
+    residues: Vec<VbResidue>
+    mappings: Vec<VbMapping>
+    modes: Vec<VbMode>
+}
+
+/// Checks the 7-byte shared Vorbis header: type byte then "vorbis".
+priv fn vb_header_matches(data: [u8], kind: u8) -> bool {
+    if data.len() < 7u64 { return false }
+    if data[0] != kind { return false }
+    data[1] == 'v'
+        && data[2] == 'o'
+        && data[3] == 'r'
+        && data[4] == 'b'
+        && data[5] == 'i'
+        && data[6] == 's'
+}
+
+priv fn vb_bits_at_header(data: [u8]) -> VbBits {
+    VbBits { pos: 56u64, total_bits: data.len() * 8u64, eop: false }
+}
+
+/// Parses the identification header fields into (channels, rate, bs0, bs1).
+priv fn vb_parse_identification(data: [u8]) -> (u32, u32, u64, u64) fails { file_converter.ConvertError } {
+    if !vb_header_matches(data, 1u8) { fail vb_err("invalid identification header") }
+    let b = vb_bits_at_header(data)
+    let version: u64 = vb_hbits(data, mut b, 32u64)?
+    if version != 0u64 { fail vb_err("unsupported Vorbis version") }
+    let channels: u64 = vb_hbits(data, mut b, 8u64)?
+    if channels == 0u64 { fail vb_err("Vorbis stream has zero channels") }
+    let rate: u64 = vb_hbits(data, mut b, 32u64)?
+    if rate == 0u64 { fail vb_err("Vorbis stream has zero sample rate") }
+    let _bitrate_max: u64 = vb_hbits(data, mut b, 32u64)?
+    let _bitrate_nominal: u64 = vb_hbits(data, mut b, 32u64)?
+    let _bitrate_min: u64 = vb_hbits(data, mut b, 32u64)?
+    let exp0: u64 = vb_hbits(data, mut b, 4u64)?
+    let exp1: u64 = vb_hbits(data, mut b, 4u64)?
+    if exp0 < 6u64 || exp0 > 13u64 || exp1 < 6u64 || exp1 > 13u64 {
+        fail vb_err("invalid Vorbis blocksize")
+    }
+    let bs0: u64 = 1u64 << exp0
+    let bs1: u64 = 1u64 << exp1
+    if bs0 > bs1 { fail vb_err("Vorbis blocksize_0 exceeds blocksize_1") }
+    let framing: u64 = vb_hbit(data, mut b)?
+    if framing == 0u64 { fail vb_err("Vorbis identification framing bit unset") }
+    (channels.to_u32(), rate.to_u32(), bs0, bs1)
+}
+
+/// Structurally validates the comment header; the framing bit must be set.
+priv fn vb_comment_valid(data: [u8]) -> bool {
+    if !vb_header_matches(data, 3u8) { return false }
+    let n: u64 = data.len()
+    let mut_pos: u64 = 7u64
+    if mut_pos > n || n - mut_pos < 4u64 { return false }
+    let vendor_len: u64 = (data[mut_pos].to_u64()
+        | (data[mut_pos + 1].to_u64() << 8u64)
+        | (data[mut_pos + 2].to_u64() << 16u64)
+        | (data[mut_pos + 3].to_u64() << 24u64))
+    mut_pos += 4u64
+    if vendor_len > n - mut_pos { return false }
+    mut_pos += vendor_len
+    if n - mut_pos < 4u64 { return false }
+    let count: u64 = (data[mut_pos].to_u64()
+        | (data[mut_pos + 1].to_u64() << 8u64)
+        | (data[mut_pos + 2].to_u64() << 16u64)
+        | (data[mut_pos + 3].to_u64() << 24u64))
+    mut_pos += 4u64
+    let i: u64 = 0u64
+    while i < count {
+        if n - mut_pos < 4u64 { return false }
+        let len: u64 = (data[mut_pos].to_u64()
+            | (data[mut_pos + 1].to_u64() << 8u64)
+            | (data[mut_pos + 2].to_u64() << 16u64)
+            | (data[mut_pos + 3].to_u64() << 24u64))
+        mut_pos += 4u64
+        if len > n - mut_pos { return false }
+        mut_pos += len
+        i += 1u64
+    }
+    if mut_pos >= n { return false }
+    (data[mut_pos] & 1u8) != 0u8
+}
+
+priv fn vb_parse_floor0(data: [u8], mut b: VbBits, books: [VbCodebook]) -> VbFloor fails { file_converter.ConvertError } {
+    let order: u64 = vb_hbits(data, mut b, 8u64)?
+    let rate: u64 = vb_hbits(data, mut b, 16u64)?
+    let bark_map_size: u64 = vb_hbits(data, mut b, 16u64)?
+    let amplitude_bits: u64 = vb_hbits(data, mut b, 6u64)?
+    let amplitude_offset: u64 = vb_hbits(data, mut b, 8u64)?
+    let number_of_books: u64 = vb_hbits(data, mut b, 4u64)? + 1u64
+    if order == 0u64 { fail vb_err("floor0 order is zero") }
+    if rate == 0u64 { fail vb_err("floor0 rate is zero") }
+    if bark_map_size == 0u64 { fail vb_err("floor0 bark map size is zero") }
+    let book_list: Vec<u8> = Vec.with_capacity<u8>(number_of_books)
+    let i: u64 = 0u64
+    while i < number_of_books {
+        let bn: u64 = vb_hbits(data, mut b, 8u64)?
+        if bn >= books.len() { fail vb_err("floor0 book number out of range") }
+        if books[bn].lookup_type == 0u8 { fail vb_err("floor0 book has no VQ lookup table") }
+        book_list.push(bn.to_u8())
+        i += 1u64
+    }
+    VbFloor {
+        kind: 0u8,
+        order,
+        rate,
+        bark_map_size,
+        amplitude_bits,
+        amplitude_offset: amplitude_offset.to_f64(),
+        books: book_list,
+    }
+}
+
+priv fn vb_parse_floor1(data: [u8], mut b: VbBits, books: [VbCodebook]) -> VbFloor fails { file_converter.ConvertError } {
+    let partitions: u64 = vb_hbits(data, mut b, 5u64)?
+    let partition_class: Vec<u8> = Vec.with_capacity<u8>(partitions)
+    let maximum_class: u64 = 0u64
+    let have_class: bool = false
+    let i: u64 = 0u64
+    while i < partitions {
+        let c: u64 = vb_hbits(data, mut b, 4u64)?
+        partition_class.push(c.to_u8())
+        if !have_class || c > maximum_class {
+            maximum_class = c
+            have_class = true
+        }
+        i += 1u64
+    }
+    let class_count: u64 = if have_class { maximum_class + 1u64 } else { 0u64 }
+    let class_dims: Vec<u8> = Vec.with_capacity<u8>(class_count)
+    let class_subs: Vec<u8> = Vec.with_capacity<u8>(class_count)
+    let class_master: Vec<i32> = Vec.with_capacity<i32>(class_count)
+    let subclass_books: Vec<i32> = []
+    let total_slots: u64 = class_count * 8u64
+    let s: u64 = 0u64
+    while s < total_slots {
+        subclass_books.push(-1i32)
+        s += 1u64
+    }
+    let c: u64 = 0u64
+    while c < class_count {
+        let dims: u64 = vb_hbits(data, mut b, 3u64)? + 1u64
+        let subs: u64 = vb_hbits(data, mut b, 2u64)?
+        class_dims.push(dims.to_u8())
+        class_subs.push(subs.to_u8())
+        let master: i64 = -1i64
+        if subs != 0u64 {
+            let mb: u64 = vb_hbits(data, mut b, 8u64)?
+            if mb >= books.len() { fail vb_err("floor1 master book out of range") }
+            master = mb.to_i64()
+        }
+        class_master.push(master.to_i32())
+        let sub_count: u64 = 1u64 << subs
+        let j: u64 = 0u64
+        while j < sub_count {
+            let raw: u64 = vb_hbits(data, mut b, 8u64)?
+            let book: i64 = raw.to_i64() - 1i64
+            if book >= 0i64 {
+                if book.to_u64() >= books.len() { fail vb_err("floor1 subclass book out of range") }
+            }
+            subclass_books[c * 8u64 + j] = book.to_i32()
+            j += 1u64
+        }
+        c += 1u64
+    }
+    let multiplier: u64 = vb_hbits(data, mut b, 2u64)? + 1u64
+    let rangebits: u64 = vb_hbits(data, mut b, 4u64)?
+    let x_list: Vec<u64> = []
+    x_list.push(0u64)
+    x_list.push(1u64 << rangebits)
+    let pi: u64 = 0u64
+    while pi < partitions {
+        let cls: u64 = partition_class[pi].to_u64()
+        let dims: u64 = class_dims[cls].to_u64()
+        let j: u64 = 0u64
+        while j < dims {
+            if x_list.len() >= 65u64 { fail vb_err("floor1 X list exceeds 65 elements") }
+            let x: u64 = vb_hbits(data, mut b, rangebits)?
+            x_list.push(x)
+            j += 1u64
+        }
+        pi += 1u64
+    }
+    let values: u64 = x_list.len()
+    let a: u64 = 0u64
+    while a < values {
+        let d: u64 = a + 1u64
+        while d < values {
+            if x_list[a] == x_list[d] { fail vb_err("duplicate floor1 X value") }
+            d += 1u64
+        }
+        a += 1u64
+    }
+    VbFloor {
+        kind: 1u8,
+        partitions,
+        partition_class,
+        class_dims,
+        class_subs,
+        class_master,
+        subclass_books,
+        multiplier,
+        rangebits,
+        x_list,
+        values,
+    }
+}
+
+priv fn vb_parse_residue(data: [u8], mut b: VbBits, books: [VbCodebook]) -> VbResidue fails { file_converter.ConvertError } {
+    let kind16: u64 = vb_hbits(data, mut b, 16u64)?
+    if kind16 > 2u64 { fail vb_err("reserved residue type") }
+    let begin: u64 = vb_hbits(data, mut b, 24u64)?
+    let end: u64 = vb_hbits(data, mut b, 24u64)?
+    let partition_size: u64 = vb_hbits(data, mut b, 24u64)? + 1u64
+    let classifications: u64 = vb_hbits(data, mut b, 6u64)? + 1u64
+    let classbook: u64 = vb_hbits(data, mut b, 8u64)?
+    if classbook >= books.len() { fail vb_err("residue classbook out of range") }
+    // Validate classifications^dimensions <= classbook entries without overflow.
+    let c: u64 = classifications
+    let acc: u64 = 1u64
+    let step: u64 = 0u64
+    let dims: u64 = books[classbook].dimensions
+    let cb_entries: u64 = books[classbook].entries
+    let over: bool = false
+    if c > 1u64 {
+        while step < dims {
+            if acc > cb_entries / c {
+                over = true
+                break
+            }
+            acc *= c
+            if acc > cb_entries {
+                over = true
+                break
+            }
+            step += 1u64
+        }
+    } else {
+        if 1u64 > cb_entries { over = true }
+    }
+    if over { fail vb_err("residue classification space exceeds classbook entries") }
+    let cascade: Vec<u8> = Vec.with_capacity<u8>(classifications)
+    let i: u64 = 0u64
+    while i < classifications {
+        let low: u64 = vb_hbits(data, mut b, 3u64)?
+        let bitflag: u64 = vb_hbit(data, mut b)?
+        let high: u64 = if bitflag != 0u64 { vb_hbits(data, mut b, 5u64)? } else { 0u64 }
+        cascade.push((high * 8u64 + low).to_u8())
+        i += 1u64
+    }
+    let rbooks: Vec<i32> = Vec.with_capacity<i32>(classifications * 8u64)
+    let t: u64 = 0u64
+    while t < classifications * 8u64 {
+        rbooks.push(-1i32)
+        t += 1u64
+    }
+    i = 0u64
+    while i < classifications {
+        let cas: u64 = cascade[i].to_u64()
+        let j: u64 = 0u64
+        while j < 8u64 {
+            if ((cas >> j) & 1u64) != 0u64 {
+                let bn: u64 = vb_hbits(data, mut b, 8u64)?
+                if bn >= books.len() { fail vb_err("residue book out of range") }
+                if books[bn].lookup_type == 0u8 { fail vb_err("residue book has no VQ lookup table") }
+                rbooks[i * 8u64 + j] = bn.to_i32()
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    VbResidue {
+        kind: kind16.to_u8(),
+        begin,
+        end,
+        partition_size,
+        classifications,
+        classbook,
+        cascade,
+        books: rbooks,
+    }
+}
+
+/// Parses the Vorbis setup header (third header packet).
+priv fn vb_parse_setup(data: [u8], channels: u32, rate: u32, bs0: u64, bs1: u64) -> VbSetup fails { file_converter.ConvertError } {
+    if !vb_header_matches(data, 5u8) { fail vb_err("invalid setup header") }
+    let b = vb_bits_at_header(data)
+    let book_count: u64 = vb_hbits(data, mut b, 8u64)? + 1u64
+    let books: Vec<VbCodebook> = Vec.with_capacity<VbCodebook>(book_count)
+    let totals: VbCbTotals = VbCbTotals { entries: 0u64, multiplicands: 0u64 }
+    let bi: u64 = 0u64
+    while bi < book_count {
+        let cb = vb_parse_codebook(data, mut b, mut totals)?
+        books.push(cb)
+        bi += 1u64
+    }
+    let time_count: u64 = vb_hbits(data, mut b, 6u64)? + 1u64
+    let ti: u64 = 0u64
+    while ti < time_count {
+        let tval: u64 = vb_hbits(data, mut b, 16u64)?
+        if tval != 0u64 { fail vb_err("nonzero time-domain transform placeholder") }
+        ti += 1u64
+    }
+    let floor_count: u64 = vb_hbits(data, mut b, 6u64)? + 1u64
+    let floors: Vec<VbFloor> = Vec.with_capacity<VbFloor>(floor_count)
+    let fi: u64 = 0u64
+    while fi < floor_count {
+        let ftype: u64 = vb_hbits(data, mut b, 16u64)?
+        if ftype == 0u64 {
+            let floor = vb_parse_floor0(data, mut b, books)?
+            floors.push(floor)
+        } else if ftype == 1u64 {
+            let floor = vb_parse_floor1(data, mut b, books)?
+            floors.push(floor)
+        } else {
+            fail vb_err("reserved floor type")
+        }
+        fi += 1u64
+    }
+    let residue_count: u64 = vb_hbits(data, mut b, 6u64)? + 1u64
+    let residues: Vec<VbResidue> = Vec.with_capacity<VbResidue>(residue_count)
+    let ri: u64 = 0u64
+    while ri < residue_count {
+        let res = vb_parse_residue(data, mut b, books)?
+        residues.push(res)
+        ri += 1u64
+    }
+    let mapping_count: u64 = vb_hbits(data, mut b, 6u64)? + 1u64
+    let mappings: Vec<VbMapping> = Vec.with_capacity<VbMapping>(mapping_count)
+    let mi: u64 = 0u64
+    while mi < mapping_count {
+        let mtype: u64 = vb_hbits(data, mut b, 16u64)?
+        if mtype != 0u64 { fail vb_err("reserved mapping type") }
+        let mut_submaps: u64 = 1u64
+        if vb_hbit(data, mut b)? != 0u64 {
+            mut_submaps = vb_hbits(data, mut b, 4u64)? + 1u64
+        }
+        let submaps: u64 = mut_submaps
+        let coupling_count: u64 = if vb_hbit(data, mut b)? != 0u64 {
+            vb_hbits(data, mut b, 8u64)? + 1u64
+        } else {
+            0u64
+        }
+        let coupling_mag: Vec<u8> = Vec.with_capacity<u8>(coupling_count)
+        let coupling_angle: Vec<u8> = Vec.with_capacity<u8>(coupling_count)
+        let channel_bits: u64 = vb_ilog(channels.to_u64() - 1u64)
+        let ci: u64 = 0u64
+        while ci < coupling_count {
+            let mag: u64 = vb_hbits(data, mut b, channel_bits)?
+            let ang: u64 = vb_hbits(data, mut b, channel_bits)?
+            if mag >= channels.to_u64() || ang >= channels.to_u64() || mag == ang {
+                fail vb_err("invalid coupling step")
+            }
+            coupling_mag.push(mag.to_u8())
+            coupling_angle.push(ang.to_u8())
+            ci += 1u64
+        }
+        let reserved: u64 = vb_hbits(data, mut b, 2u64)?
+        if reserved != 0u64 { fail vb_err("reserved mapping bits set") }
+        let mux: Vec<u8> = Vec.with_capacity<u8>(channels.to_u64())
+        if submaps > 1u64 {
+            let ch: u64 = 0u64
+            while ch < channels.to_u64() {
+                let m: u64 = vb_hbits(data, mut b, 4u64)?
+                if m >= submaps { fail vb_err("mapping mux out of range") }
+                mux.push(m.to_u8())
+                ch += 1u64
+            }
+        } else {
+            let ch: u64 = 0u64
+            while ch < channels.to_u64() {
+                mux.push(0u8)
+                ch += 1u64
+            }
+        }
+        let submap_floor: Vec<u8> = Vec.with_capacity<u8>(submaps)
+        let submap_residue: Vec<u8> = Vec.with_capacity<u8>(submaps)
+        let si: u64 = 0u64
+        while si < submaps {
+            let _unused_time: u64 = vb_hbits(data, mut b, 8u64)?
+            let fl: u64 = vb_hbits(data, mut b, 8u64)?
+            if fl >= floors.len() { fail vb_err("mapping floor number out of range") }
+            let rs: u64 = vb_hbits(data, mut b, 8u64)?
+            if rs >= residues.len() { fail vb_err("mapping residue number out of range") }
+            submap_floor.push(fl.to_u8())
+            submap_residue.push(rs.to_u8())
+            si += 1u64
+        }
+        mappings.push(VbMapping {
+            submaps,
+            coupling_mag,
+            coupling_angle,
+            mux,
+            submap_floor,
+            submap_residue,
+        })
+        mi += 1u64
+    }
+    let mode_count: u64 = vb_hbits(data, mut b, 6u64)? + 1u64
+    let modes: Vec<VbMode> = Vec.with_capacity<VbMode>(mode_count)
+    let moi: u64 = 0u64
+    while moi < mode_count {
+        let blockflag: bool = vb_hbit(data, mut b)? != 0u64
+        let windowtype: u64 = vb_hbits(data, mut b, 16u64)?
+        if windowtype != 0u64 { fail vb_err("reserved window type") }
+        let transformtype: u64 = vb_hbits(data, mut b, 16u64)?
+        if transformtype != 0u64 { fail vb_err("reserved transform type") }
+        let mapping: u64 = vb_hbits(data, mut b, 8u64)?
+        if mapping >= mappings.len() { fail vb_err("mode mapping out of range") }
+        modes.push(VbMode { blockflag, mapping: mapping.to_u8() })
+        moi += 1u64
+    }
+    let framing: u64 = vb_hbit(data, mut b)?
+    if framing == 0u64 { fail vb_err("setup header framing bit unset") }
+    VbSetup {
+        channels,
+        rate,
+        bs0,
+        bs1,
+        books,
+        floors,
+        residues,
+        mappings,
+        modes,
+    }
+}

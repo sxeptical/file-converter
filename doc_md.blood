@@ -1,0 +1,1812 @@
+namespace file_converter.doc
+
+// Markdown -> HTML matching pulldown-cmark 0.13 with TABLES, FOOTNOTES,
+// STRIKETHROUGH and TASKLISTS over pkg/md's GFM block/inline event parser,
+// plus a top-level GFM-footnote definition extractor.
+
+pub struct FnDef {
+    pub label: str
+    pub body: str
+}
+
+struct MdState {
+    end_newline: bool = true
+    overflow: bool = false
+    fn_nums: Map<str, u64>
+    fn_next: u64 = 1
+    fn_lookup: Map<str, u64>
+    fn_alias: Map<str, str>
+    fn_defs: Vec<FnDef>
+    fn_mark: str
+    esc_mark: str
+    lbl_mark: str
+    task: u8 = 0
+}
+
+struct InlineCtx {
+    img_depth: u64 = 0
+    has_title: bool = false
+    title: Vec<u8>
+    cands: Vec<(u64, u64)>
+    cursor: u64 = 0
+}
+
+/// Records byte spans of `<...>` CommonMark autolinks in `b`, skipping code
+/// spans and backslash escapes. Used to tell angle autolinks (which
+/// pulldown-cmark renders) from pkg/md's GFM extended bare autolinks.
+fn md_find_angle_cands(b: [u8], mut out: Vec<(u64, u64)>) {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '`' {
+            let run0 = i
+            while i < n && b[i] == '`' { i += 1 }
+            let run = i - run0
+            let j = i
+            let found = false
+            let lim = if i + 4096 < n { i + 4096 } else { n }
+            while j < lim {
+                if b[j] == '`' {
+                    let k0 = j
+                    while j < lim && b[j] == '`' { j += 1 }
+                    if j - k0 == run && j - k0 < lim { found = true; break }
+                } else {
+                    j += 1
+                }
+            }
+            if found { i = j } else { i = run0 + run }
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if c == '<' {
+            let j = i + 1
+            while j < n && b[j] != '>' && b[j] != '<' && b[j] != '\n' { j += 1 }
+            if j < n && b[j] == '>' && md.is_angle_autolink(b[i + 1..j]) {
+                out.push((i + 1, j))
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+fn md_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn md_autolink_is_angle(mut ic: InlineCtx, src: [u8], txt: [u8]) -> bool {
+    let n = ic.cands.len()
+    let mut_k = ic.cursor
+    while mut_k < n {
+        let (st, en) = ic.cands[mut_k]
+        if md_bytes_eq(src[st..en], txt) {
+            ic.cursor = mut_k + 1
+            return true
+        }
+        mut_k += 1
+    }
+    false
+}
+
+fn md_lower(s: str) -> str {
+    std.text.lower(s)
+}
+
+fn md_unescape_label(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < n {
+            let d = s.byte(i + 1)
+            if (d >= '!' && d <= '/') || (d >= ':' && d <= '@') || (d >= '[' && d <= '`') || (d >= '{' && d <= '~') {
+                out.push_byte(d)
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn md_pick_mark(src: str) -> str {
+    let base = "FCFNMARKQ"
+    let bl = base.len()
+    let n = src.len()
+    let found = false
+    let max_x: u64 = 0
+    let i: u64 = 0
+    while i + bl <= n {
+        let same = for k in 0..bl {
+            if src.byte(i + k) != base.byte(k) { break false }
+        } else { true }
+        if same {
+            found = true
+            let j = i + bl
+            let mut_e = j
+            while mut_e < n && src.byte(mut_e) == 'X' { mut_e += 1 }
+            if mut_e - j > max_x { max_x = mut_e - j }
+            i = mut_e
+        } else {
+            i += 1
+        }
+    }
+    if !found { return base }
+    let out = std.bytes.Bytes.new()
+    out.push_str(base)
+    for _ in 0..(max_x + 1u64) { out.push_byte('X') }
+    out.to_str() ?? ""
+}
+
+fn md_is_ascii_punct(c: u8) -> bool {
+    (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+fn md_protect_escaped_refs(src: str, mark_esc: str, mark_lbl: str) -> str {
+    // Phase 1: protect `\[` before `^` (odd backslash runs).
+    let mid = std.bytes.Bytes.new()
+    if std.bytes.find_byte(src, 0, src.len(), '\\') == src.len() {
+        mid.push_str(src)
+    } else {
+        let n = src.len()
+        let i: u64 = 0
+        while i < n {
+            let c = src.byte(i)
+            if c == '\\' {
+                let run0 = i
+                while i < n && src.byte(i) == '\\' { i += 1 }
+                let run = i - run0
+                if i + 1 < n && src.byte(i) == '[' && src.byte(i + 1) == '^' && (run % 2) == 1 {
+                    for _ in 0..(run - 1) { mid.push_byte('\\') }
+                    mid.push_str(mark_esc)
+                    i += 1
+                } else {
+                    for _ in 0..run { mid.push_byte('\\') }
+                }
+                continue
+            }
+            mid.push_byte(c)
+            i += 1
+        }
+    }
+    let a = mid.to_str() ?? ""
+    // Phase 2: replace every `[^label]` reference with a marker token holding the raw
+    // label bytes as hex, so inline parsing cannot split or unescape the label.
+    let out = std.bytes.Bytes.new()
+    let m = a.len()
+    let k: u64 = 0
+    while k < m {
+        if a.byte(k) == '[' && k + 1 < m && a.byte(k + 1) == '^' {
+            let e = k + 2
+            let ok = false
+            while e < m {
+                let c = a.byte(e)
+                if c == '\\' && e + 1 < m && md_is_ascii_punct(a.byte(e + 1)) {
+                    e += 2
+                    continue
+                }
+                if c == ']' { ok = true; break }
+                if c == '[' || c == '\n' { break }
+                e += 1
+            }
+            if ok {
+                out.push_str(mark_lbl)
+                let t = k + 2
+                while t < e {
+                    let b = a.byte(t)
+                    out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+                    out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+                    t += 1
+                }
+                out.push_byte(';')
+                k = e + 1
+                continue
+            }
+        }
+        out.push_byte(a.byte(k))
+        k += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn md_marker_at(b: [u8], at: u64, mark: str) -> bool {
+    let ml = mark.len()
+    if at + ml > b.len() { return false }
+    for k in 0..ml {
+        if b[at + k] != mark.byte(k) { return false }
+    }
+    true
+}
+
+/// Decodes a label token (`ml` + hex bytes + `;`) at `b[at]` into `out` and
+/// returns the total bytes consumed, or 0 when `b[at]` is not a valid token.
+fn md_label_token_raw(b: [u8], at: u64, ml: str, mut out: std.bytes.Bytes) -> u64 {
+    let ll = ml.len()
+    let n = b.len()
+    if ll == 0 || at + ll > n || !md_marker_at(b, at, ml) { return 0 }
+    let mut_i = at + ll
+    loop {
+        if mut_i >= n { return 0 }
+        if b[mut_i] == ';' { return mut_i + 1u64 - at }
+        if mut_i + 1u64 >= n { return 0 }
+        let hi = std.enc.HEX_VALUES[b[mut_i].to_u64()]
+        let lo = std.enc.HEX_VALUES[b[mut_i + 1u64].to_u64()]
+        if hi >= 16u8 || lo >= 16u8 { return 0 }
+        out.push_byte(hi * 16u8 + lo)
+        mut_i += 2u64
+    }
+}
+
+/// Copies `b` replacing protected markers with their raw source bytes:
+/// `mark_esc` -> `\[`, a label token -> `[^` + raw label + `]`.
+fn md_decode_raw_markers(mut out: std.bytes.Bytes, b: [u8], me: str, ml: str) -> () {
+    let el = me.len()
+    let ll = ml.len()
+    let i: u64 = 0
+    let st: u64 = 0
+    let n = b.len()
+    while i < n {
+        if el > 0 && md_marker_at(b, i, me) {
+            if i > st { out.push_bytes(b[st..i]) }
+            out.push_byte('\\')
+            out.push_byte('[')
+            i += el
+            st = i
+        } else if ll > 0 && md_marker_at(b, i, ml) {
+            if i > st { out.push_bytes(b[st..i]) }
+            out.push_byte('[')
+            out.push_byte('^')
+            let used = md_label_token_raw(b, i, ml, mut out)
+            if used == 0 {
+                out.push_bytes(b[i..n])
+                return
+            }
+            out.push_byte(']')
+            i += used
+            st = i
+        } else {
+            i += 1
+        }
+    }
+    if st < n { out.push_bytes(b[st..n]) }
+}
+
+fn md_has_raw_marker(b: [u8], st: MdState) -> bool {
+    if st.esc_mark.len() == 0 { return false }
+    std.bytes.find_byte(b, 0, b.len(), st.esc_mark.byte(0)) < b.len()
+}
+
+fn md_escape_body_marked(mut out: std.bytes.Bytes, mut st: MdState, b: [u8]) {
+    if !md_has_raw_marker(b, st) {
+        md_escape_body(mut out, mut st, b)
+        return
+    }
+    let tmp = std.bytes.Bytes.new()
+    md_decode_raw_markers(mut tmp, b, st.esc_mark, st.lbl_mark)
+    md_escape_body(mut out, mut st, tmp.view_of())
+}
+
+fn md_escape_attr_marked(mut out: std.bytes.Bytes, b: [u8], mut st: MdState) {
+    if !md_has_raw_marker(b, st) {
+        md_escape_attr_st(mut out, mut st, b)
+        return
+    }
+    let tmp = std.bytes.Bytes.new()
+    md_decode_raw_markers(mut tmp, b, st.esc_mark, st.lbl_mark)
+    md_escape_attr_st(mut out, mut st, tmp.view_of())
+}
+
+/// Raw label from a label token in an inline Text span.
+fn md_label_token_str(b: [u8], at: u64, ml: str) -> Option<(str, u64)> {
+    let tmp = std.bytes.Bytes.new()
+    let used = md_label_token_raw(b, at, ml, mut tmp)
+    if used == 0 { return .None }
+    .Some((tmp.to_str() ?? "", used))
+}
+
+fn md_is_ascii_ws_byte(c: u8) -> bool {
+    c == ' ' || (c >= 0x09 && c <= 0x0D)
+}
+
+/// pulldown-cmark's footnote label normalization: trim and collapse ASCII
+/// whitespace runs to one space, preserving case and bytes (including escapes).
+fn md_normalize_label(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0
+    let pending = false
+    while i < n {
+        let b = raw.byte(i)
+        if md_is_ascii_ws_byte(b) {
+            if out.len() > 0 { pending = true }
+            i += 1
+            continue
+        }
+        if pending {
+            out.push_byte(' ')
+            pending = false
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn md_normalize_newlines(src: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1 < n && src.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn md_line_blank(s: str, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        let c = s.byte(i)
+        if c != ' ' && c != '\t' { return false }
+        i += 1
+    }
+    true
+}
+
+/// If `s[a..b]` begins with at least four columns of indentation (tabs to
+/// multiples of four), returns the offset after those columns.
+fn md_strip_indent4(s: str, a: u64, b: u64) -> Option<u64> {
+    let i = a
+    let col: u64 = 0
+    while i < b && col < 4 {
+        let c = s.byte(i)
+        if c == ' ' {
+            col += 1
+            i += 1
+        } else if c == '\t' {
+            col += 4 - (col % 4)
+            i += 1
+        } else {
+            break
+        }
+    }
+    if col >= 4 { .Some(i) } else { .None }
+}
+
+fn md_fence_open(s: str, a: u64, b: u64) -> Option<(u8, u64)> {
+    let i = a
+    let sp: u64 = 0
+    while i < b && s.byte(i) == ' ' && sp < 4 { sp += 1; i += 1 }
+    if sp >= 4 || i >= b { return .None }
+    let ch = s.byte(i)
+    if ch != '`' && ch != '~' { return .None }
+    let run: u64 = 0
+    while i + run < b && s.byte(i + run) == ch { run += 1 }
+    if run < 3 { return .None }
+    if ch == '`' {
+        let j = i + run
+        while j < b {
+            if s.byte(j) == '`' { return .None }
+            j += 1
+        }
+    }
+    .Some((ch, run))
+}
+
+fn md_fence_close(s: str, a: u64, b: u64, ch: u8, need: u64) -> bool {
+    let i = a
+    let sp: u64 = 0
+    while i < b && s.byte(i) == ' ' && sp < 4 { sp += 1; i += 1 }
+    if sp >= 4 || i >= b || s.byte(i) != ch { return false }
+    let run: u64 = 0
+    while i + run < b && s.byte(i + run) == ch { run += 1 }
+    if run < need { return false }
+    let j = i + run
+    while j < b {
+        if s.byte(j) != ' ' && s.byte(j) != '\t' { return false }
+        j += 1
+    }
+    true
+}
+
+fn md_ascii_lower_char(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+fn md_ci_at(hay: str, at: u64, needle: str) -> bool {
+    for k in 0..needle.len() {
+        if md_ascii_lower_char(hay.byte(at + k)) != md_ascii_lower_char(needle.byte(k)) {
+            return false
+        }
+    }
+    true
+}
+
+fn md_contains_ci(hay: str, a: u64, b: u64, needle: str) -> bool {
+    let nn = needle.len()
+    if b - a < nn { return false }
+    let i = a
+    while i + nn <= b {
+        if md_ci_at(hay, i, needle) { return true }
+        i += 1
+    }
+    false
+}
+
+fn md_html_start(s: str, a: u64, b: u64) -> u64 {
+    // Returns 0 for none, 1 for HTML block ending at blank line, 2 for one
+    // ending at </script>, 3 at </style>, 4 at </pre>, 5 at </textarea>,
+    // 6 at -->, 7 at ?>, 8 at ]]>
+    let i = a
+    let sp: u64 = 0
+    while i < b && s.byte(i) == ' ' && sp < 4 { sp += 1; i += 1 }
+    if sp >= 4 || i >= b || s.byte(i) != '<' { return 0 }
+    if i + 4 <= b && s.byte(i + 1) == '!' && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' { return 6 }
+    if i + 2 <= b && s.byte(i + 1) == '?' { return 7 }
+    if i + 9 <= b && md_contains_ci(s, i, i + 9, "<![CDATA[") { return 8 }
+    let j = i + 1
+    let mut_slash = j < b && s.byte(j) == '/'
+    if mut_slash { j += 1 }
+    let ts = j
+    while j < b {
+        let c = s.byte(j)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+            j += 1
+        } else {
+            break
+        }
+    }
+    if j == ts { return 0 }
+    let name = std.text.from_utf8_slice(s[ts..j]) ?? ""
+    let lname = std.text.lower(name)
+    if lname == "script" { return 2 }
+    if lname == "style" { return 3 }
+    if lname == "pre" { return 4 }
+    if lname == "textarea" { return 5 }
+    if mut_slash { return 0 }
+    if j < b {
+        let c = s.byte(j)
+        if c != ' ' && c != '\t' && c != '>' && c != '/' { return 0 }
+    }
+    let tags = ["address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"]
+    for t in tags {
+        if lname == t { return 1 }
+    }
+    0
+}
+
+fn md_html_ends(close_code: u64, s: str, a: u64, b: u64) -> bool {
+    if close_code == 2 { return md_contains_ci(s, a, b, "</script") }
+    if close_code == 3 { return md_contains_ci(s, a, b, "</style") }
+    if close_code == 4 { return md_contains_ci(s, a, b, "</pre") }
+    if close_code == 5 { return md_contains_ci(s, a, b, "</textarea") }
+    if close_code == 6 { return md_contains_ci(s, a, b, "-->") }
+    if close_code == 7 { return md_contains_ci(s, a, b, "?>") }
+    if close_code == 8 { return md_contains_ci(s, a, b, "]]>") }
+    false
+}
+
+/// Detects `[^label]:` at the start of a line (up to 3 spaces indent).
+/// Returns (label_start, label_end, content_start).
+/// If the line starts (within 3 spaces) with a list marker followed by space/tab,
+/// returns (content_start, prefix_columns).
+fn md_list_content(s: str, a: u64, b: u64) -> Option<(u64, u64)> {
+    let i = a
+    let lead: u64 = 0
+    while i < b && s.byte(i) == ' ' && lead < 4 { i += 1; lead += 1 }
+    if lead >= 4 || i >= b { return .None }
+    let c = s.byte(i)
+    if c == '-' || c == '+' || c == '*' {
+        i += 1
+    } else if c >= '0' && c <= '9' {
+        let ds = i
+        while i < b && s.byte(i) >= '0' && s.byte(i) <= '9' && i - ds < 10 { i += 1 }
+        if i >= b || (s.byte(i) != '.' && s.byte(i) != ')') { return .None }
+        i += 1
+    } else {
+        return .None
+    }
+    if i >= b || (s.byte(i) != ' ' && s.byte(i) != '\t') { return .None }
+    while i < b && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    let col = {
+        let k = a
+        let col0: u64 = 0
+        while k < i {
+            if s.byte(k) == '\t' { col0 = (col0 / 4 + 1) * 4 } else { col0 += 1 }
+            k += 1
+        }
+        // Content indent for a list item is marker columns + one space (not all
+        // spacing; extra spaces beyond 4 would be code). Use actual column here.
+        col0
+    }
+    .Some((i, col))
+}
+
+/// Consumes up to `cols` columns of spaces/tabs; returns None if the line has
+/// fewer non-blank indentation columns or hits a non-space before `cols`.
+fn md_strip_cols(s: str, a: u64, b: u64, cols: u64) -> Option<u64> {
+    let i = a
+    let col: u64 = 0
+    while i < b && col < cols {
+        let c = s.byte(i)
+        if c == ' ' {
+            col += 1
+            i += 1
+        } else if c == '\t' {
+            col += 4 - (col % 4)
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    if col >= cols { .Some(i) } else { .None }
+}
+
+/// Offset of the content after leading blockquote markers (`>` containers).
+fn md_quote_content(s: str, a: u64, b: u64) -> (u64, u64) {
+    let i = a
+    let depth: u64 = 0
+    while i < b {
+        let save = i
+        let sp: u64 = 0
+        while i < b && s.byte(i) == ' ' && sp < 4 { sp += 1; i += 1 }
+        if sp < 4 && i < b && s.byte(i) == '>' {
+            depth += 1
+            i += 1
+            if i < b && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+            continue
+        }
+        i = save
+        break
+    }
+    (i, depth)
+}
+
+fn md_fn_def_at(s: str, a: u64, b: u64) -> Option<(u64, u64, u64)> {
+    let i = a
+    let sp: u64 = 0
+    while i < b && s.byte(i) == ' ' && sp < 4 { sp += 1; i += 1 }
+    if sp >= 4 || i + 3 > b { return .None }
+    if i < b && s.byte(i) == '\t' { return .None }
+    if s.byte(i) != '[' || s.byte(i + 1) != '^' { return .None }
+    let ls = i + 2
+    let j = ls
+    while j < b {
+        let c = s.byte(j)
+        if c == '\\' && j + 1 < b {
+            j += 2
+            continue
+        }
+        if c == ']' { break }
+        if c == '[' { return .None }
+        j += 1
+    }
+    if j >= b || s.byte(j) != ']' || j == ls { return .None }
+    if j + 1 >= b || s.byte(j + 1) != ':' { return .None }
+    .Some((ls, j, j + 2))
+}
+
+fn md_block_interrupts(s: str, a: u64, b: u64) -> bool {
+    let i = a
+    let sp: u64 = 0
+    while i < b && s.byte(i) == ' ' && sp < 4 { sp += 1; i += 1 }
+    if sp >= 4 || i >= b { return false }
+    let c = s.byte(i)
+    if c == '#' || c == '>' || c == '`' || c == '~' || c == '<' { return true }
+    if c == '-' || c == '+' || c == '*' {
+        if i + 1 >= b || s.byte(i + 1) == ' ' || s.byte(i + 1) == '\t' { return true }
+        return true
+    }
+    if c >= '0' && c <= '9' {
+        let j = i
+        while j < b && s.byte(j) >= '0' && s.byte(j) <= '9' { j += 1 }
+        if j < b && (s.byte(j) == '.' || s.byte(j) == ')') {
+            if j + 1 >= b || s.byte(j + 1) == ' ' || s.byte(j + 1) == '\t' { return true }
+        }
+    }
+    false
+}
+
+fn md_append_line_slice(mut body: std.bytes.Bytes, s: str, a: u64, b: u64) {
+    body.push_bytes(s[a..b])
+    body.push_byte('\n')
+}
+
+/// Indentation columns of leading spaces/tabs on the line `s[a..b]`.
+fn md_leading_cols(s: str, a: u64, b: u64) -> u64 {
+    let i = a
+    let col: u64 = 0
+    while i < b {
+        let c = s.byte(i)
+        if c == ' ' {
+            col += 1
+            i += 1
+        } else if c == '\t' {
+            col += 4 - (col % 4)
+            i += 1
+        } else {
+            break
+        }
+    }
+    col
+}
+
+/// Replaces top-level GFM footnote definitions with paragraph sentinels and
+/// fills `st.fn_lookup` / `st.fn_defs`. Returns the rewritten document.
+fn md_extract_footnotes(src: str, mut st: MdState) -> str {
+    let lines = doc_lines(src)
+    let main = std.bytes.Bytes.new()
+    let nlines = lines.len()
+    let pos: u64 = 0
+    let i: u64 = 0
+    let in_fence = false
+    let fence_ch: u8 = 0
+    let fence_run: u64 = 0
+    let fence_qdepth: u64 = 0
+    let html_mode: u64 = 0
+    let html_qdepth: u64 = 0
+    let active_list_col: u64 = 0
+    let active_list_q: u64 = 0
+
+    while i < nlines {
+        let (a, b) = lines[i]
+        let (qcs, qdepth) = md_quote_content(src, a, b)
+        if in_fence {
+            if qdepth == fence_qdepth {
+                if md_fence_close(src, qcs, b, fence_ch, fence_run) {
+                    in_fence = false
+                }
+            } else if qdepth < fence_qdepth {
+                in_fence = false
+            }
+            i += 1
+            continue
+        }
+        if html_mode != 0 {
+            if qdepth < html_qdepth {
+                html_mode = 0
+            } else if qdepth == html_qdepth {
+                if html_mode == 1 {
+                    if md_line_blank(src, qcs, b) { html_mode = 0 }
+                } else if md_html_ends(html_mode, src, qcs, b) {
+                    html_mode = 0
+                }
+            }
+            i += 1
+            continue
+        }
+        let fq: Option<(u8, u64)> = if md_fence_open(src, qcs, b) is .Some(fr) {
+            .Some(fr)
+        } else if qdepth == 0 && md_list_content(src, a, b) is .Some((lcs, _lc)) {
+            md_fence_open(src, lcs, b)
+        } else {
+            .None
+        }
+        if fq is .Some((ch, run)) {
+            in_fence = true
+            fence_ch = ch
+            fence_run = run
+            fence_qdepth = qdepth
+            i += 1
+            continue
+        }
+        let hm = md_html_start(src, qcs, b)
+        if hm != 0 {
+            html_mode = hm
+            html_qdepth = qdepth
+            if hm == 1 {
+                // type 6/7 ends at a blank line
+            } else if md_html_ends(hm, src, qcs, b) {
+                html_mode = 0
+            }
+            i += 1
+            continue
+        }
+        if !md_line_blank(src, qcs, b) {
+            if md_list_content(src, qcs, b) is .Some((_lcs, lc)) {
+                active_list_col = lc
+                active_list_q = qdepth
+            } else if active_list_col > 0 {
+                if active_list_q != qdepth || md_leading_cols(src, qcs, b) < active_list_col {
+                    active_list_col = 0
+                }
+            }
+        }
+        let def_cs = qcs
+        let list_col: u64 = 0
+        let list_pref = false
+        if md_list_content(src, qcs, b) is .Some((lcs, lc)) {
+            def_cs = lcs
+            list_col = lc
+            list_pref = true
+        } else if active_list_col > 0 && active_list_q == qdepth {
+            if md_strip_cols(src, qcs, b, active_list_col) is .Some(cs0) {
+                def_cs = cs0
+                list_col = active_list_col
+                list_pref = true
+            }
+        }
+        if md_fn_def_at(src, def_cs, b) is .Some((ls, le, cs)) {
+            // Build body from the rest of the definition line and continuations.
+            let body = std.bytes.Bytes.new()
+            let mut_rs = cs
+            while mut_rs < b && (src.byte(mut_rs) == ' ' || src.byte(mut_rs) == '\t') { mut_rs += 1 }
+            md_append_line_slice(mut body, src, mut_rs, b)
+            let mut_last = i
+            let mut_j = i + 1
+            while mut_j < nlines {
+                let (a2, b2) = lines[mut_j]
+                let (c2, qd2) = md_quote_content(src, a2, b2)
+                if qd2 != qdepth { break }
+                if md_line_blank(src, c2, b2) {
+                    let bstart = mut_j
+                    let mut_k = mut_j
+                    while mut_k < nlines {
+                        let (ak, bk) = lines[mut_k]
+                        let (ck, qdk) = md_quote_content(src, ak, bk)
+                        if qdk != qdepth || !md_line_blank(src, ck, bk) { break }
+                        mut_k += 1
+                    }
+                    if mut_k >= nlines { break }
+                    let (ak, bk) = lines[mut_k]
+                    let (ck, qdk) = md_quote_content(src, ak, bk)
+                    if qdk == qdepth {
+                        let eff_k: Option<u64> = if list_pref { md_strip_cols(src, ck, bk, list_col) } else { .Some(ck) }
+                        if eff_k is .Some(ek) && md_strip_indent4(src, ek, bk) is .Some(stripped) {
+                            for _ in bstart..mut_k { body.push_byte('\n') }
+                            md_append_line_slice(mut body, src, stripped, bk)
+                            mut_last = mut_k
+                            mut_j = mut_k + 1
+                            continue
+                        }
+                    }
+                    break
+                }
+                let ec2: u64 = if list_pref {
+                    if md_strip_cols(src, c2, b2, list_col) is .Some(v) { v } else { c2 }
+                } else { c2 }
+                if md_fn_def_at(src, ec2, b2) is .Some(_) {
+                    break
+                }
+                if md_strip_indent4(src, ec2, b2) is .Some(stripped) {
+                    md_append_line_slice(mut body, src, stripped, b2)
+                    mut_last = mut_j
+                    mut_j += 1
+                    continue
+                }
+                if md_block_interrupts(src, ec2, b2) {
+                    break
+                }
+                md_append_line_slice(mut body, src, ec2, b2)
+                mut_last = mut_j
+                mut_j += 1
+            }
+            // Copy source before this definition and insert a sentinel paragraph.
+            main.push_bytes(src[pos..a])
+            if qdepth > 0 && !list_pref {
+                // Keep separation and the sentinel inside the same quote containers.
+                if main.len() > 0 && main.byte(main.len() - 1) != '\n' { main.push_byte('\n') }
+                main.push_bytes(src[a..qcs])
+                main.push_byte('\n')
+                main.push_bytes(src[a..qcs])
+            } else if list_pref {
+                // The list marker/indent prefix keeps the sentinel in its item.
+                main.push_bytes(src[a..def_cs])
+            } else {
+                if main.len() > 0 {
+                    if main.byte(main.len() - 1) != '\n' { main.push_byte('\n') }
+                    if main.len() < 2 || main.byte(main.len() - 2) != '\n' { main.push_byte('\n') }
+                }
+            }
+            let label_raw = src[ls..le].clone()
+            let label = md_normalize_label(label_raw)
+            let body_str = body.to_str() ?? ""
+            let idx = st.fn_defs.len()
+            let key = md_lower(label)
+            if !st.fn_lookup.contains(key) {
+                st.fn_lookup.insert(key.clone(), idx)
+            }
+            let ukey = md_lower(md_unescape_label(label_raw))
+            if !st.fn_alias.contains(ukey) {
+                st.fn_alias.insert(ukey, label.clone())
+            }
+            st.fn_defs.push(FnDef { label: label.clone(), body: body_str })
+            main.push_str(st.fn_mark)
+            main.push_u64(idx)
+            main.push_str("END\n")
+            if qdepth > 0 && !list_pref {
+                main.push_bytes(src[a..qcs])
+                main.push_byte('\n')
+            } else if list_pref {
+                // No extra blank: preserve the list's tight/loose pairing.
+            } else {
+                main.push_byte('\n')
+            }
+            // Advance pos past consumed definition lines (including their terminators).
+            let end_byte: u64 = if mut_last + 1 < nlines {
+                lines[mut_last + 1].0
+            } else {
+                src.len()
+            }
+            pos = end_byte
+            i = mut_last + 1
+            continue
+        }
+        i += 1
+    }
+    main.push_bytes(src[pos..src.len()])
+    main.to_str() ?? ""
+}
+
+fn md_sentinel_index(b: [u8], mark: str) -> Option<u64> {
+    let ml = mark.len()
+    if b.len() <= ml + 3 { return .None }
+    for k in 0..ml {
+        if b[k] != mark.byte(k) { return .None }
+    }
+    let n = b.len()
+    if b[n - 3] != 'E' || b[n - 2] != 'N' || b[n - 1] != 'D' { return .None }
+    if ml >= n - 3 { return .None }
+    let v: u64 = 0
+    for k in ml..(n - 3) {
+        let c = b[k]
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    .Some(v)
+}
+
+/// Finds a definition sentinel at the end of `b` even when a paragraph starts
+/// before it (a tight list item whose definition sits on the next line).
+/// Returns (definition index, prefix end with trailing whitespace trimmed).
+fn md_trailing_sentinel(b: [u8], mark: str) -> Option<(u64, u64)> {
+    let ml = mark.len()
+    let n = b.len()
+    if ml == 0 || n <= ml + 3 { return .None }
+    if b[n - 3] != 'E' || b[n - 2] != 'N' || b[n - 1] != 'D' { return .None }
+    let mut_d = n - 3
+    while mut_d > 0 && b[mut_d - 1] >= '0' && b[mut_d - 1] <= '9' { mut_d -= 1 }
+    if mut_d == n - 3 || mut_d < ml { return .None }
+    let st0 = mut_d - ml
+    for k in 0..ml {
+        if b[st0 + k] != mark.byte(k) { return .None }
+    }
+    let idx: u64 = 0
+    for k in mut_d..(n - 3) {
+        idx = idx * 10u64 + (b[k] - '0').to_u64()
+    }
+    let mut_pe = st0
+    while mut_pe > 0 && (b[mut_pe - 1] == ' ' || b[mut_pe - 1] == '\t' || b[mut_pe - 1] == '\r' || b[mut_pe - 1] == '\n') {
+        mut_pe -= 1
+    }
+    .Some((idx, mut_pe))
+}
+
+// ---------------------------------------------------------------------------
+// Writing helpers and escapes
+// ---------------------------------------------------------------------------
+
+fn md_put(mut out: std.bytes.Bytes, mut st: MdState, s: str) {
+    if st.overflow || s.len() == 0 { return }
+    out.push_str(s)
+    st.end_newline = s.byte(s.len() - 1) == '\n'
+}
+
+fn md_put_bytes(mut out: std.bytes.Bytes, mut st: MdState, b: [u8]) {
+    if st.overflow || b.len() == 0 { return }
+    out.push_bytes(b)
+    st.end_newline = b[b.len() - 1] == '\n'
+}
+
+fn md_check_cap(mut st: MdState, used: u64) {
+    if used > MAX_OUTPUT_BYTES { st.overflow = true }
+}
+
+fn md_escape_body(mut out: std.bytes.Bytes, mut st: MdState, b: [u8]) {
+    let i: u64 = 0
+    let start: u64 = 0
+    let n = b.len()
+    while i < n {
+        let c = b[i]
+        if c == '&' || c == '<' || c == '>' {
+            if i > start { out.push_bytes(b[start..i]) }
+            if c == '&' {
+                out.push_str("&amp;")
+            } else if c == '<' {
+                out.push_str("&lt;")
+            } else {
+                out.push_str("&gt;")
+            }
+            if out.len() > MAX_OUTPUT_BYTES {
+                st.overflow = true
+                return
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n { out.push_bytes(b[start..n]) }
+    if out.len() > MAX_OUTPUT_BYTES { st.overflow = true; return }
+    if n > 0 { st.end_newline = b[n - 1] == '\n' }
+}
+
+fn md_escape_attr(mut out: std.bytes.Bytes, b: [u8]) {
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else if c == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+fn md_escape_attr_st(mut out: std.bytes.Bytes, mut st: MdState, b: [u8]) {
+    if st.overflow { return }
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else if c == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(c)
+        }
+        if out.len() > MAX_OUTPUT_BYTES {
+            st.overflow = true
+            return
+        }
+    }
+}
+
+fn md_href_safe(c: u8) -> bool {
+    if c >= 0x80 { return false }
+    if c >= 'a' && c <= 'z' { return true }
+    if c >= 'A' && c <= 'Z' { return true }
+    if c >= '0' && c <= '9' { return true }
+    match c {
+        '!' | '#' | '$' | '%' | '(' | ')' | '*' | '+' | ',' | '-' | '.' | '/' | ':' | ';' | '=' | '?' | '@' | '^' | '_' | '`' | '~' => true,
+        _ => false,
+    }
+}
+
+fn md_escape_href(mut out: std.bytes.Bytes, mut st: MdState, b: [u8]) {
+    for i in 0..b.len() {
+        let c = b[i]
+        if md_href_safe(c) {
+            out.push_byte(c)
+        } else if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '\'' {
+            out.push_str("&#x27;")
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper(c.to_u64() >> 4))
+            out.push_byte(std.enc.hex_digit_upper(c.to_u64() & 15))
+        }
+        if out.len() > MAX_OUTPUT_BYTES {
+            st.overflow = true
+            return
+        }
+    }
+}
+
+fn md_escape_href_marked(mut out: std.bytes.Bytes, mut st: MdState, b: [u8]) {
+    if st.esc_mark.len() > 0 && md_has_raw_marker(b, st) {
+        let tmp = std.bytes.Bytes.new()
+        md_decode_raw_markers(mut tmp, b, st.esc_mark, st.lbl_mark)
+        md_escape_href(mut out, mut st, tmp.view_of())
+    } else {
+        md_escape_href(mut out, mut st, b)
+    }
+}
+
+fn md_check_cap_out(mut st: MdState, out: std.bytes.Bytes) {
+    if out.len() > MAX_OUTPUT_BYTES { st.overflow = true }
+}
+
+// ---------------------------------------------------------------------------
+// Inline rendering
+// ---------------------------------------------------------------------------
+
+fn md_fn_number(mut st: MdState, label: str) -> u64 {
+    if st.fn_nums.lookup(label) is .Some(n) { return n }
+    let n = st.fn_next
+    st.fn_next += 1
+    st.fn_nums.insert(label.clone(), n)
+    n
+}
+
+/// Emits text with HTML body/attribute escaping and footnote reference
+/// replacement. `attr` selects full attribute escaping and `[N]` alt form.
+fn md_emit_text(mut out: std.bytes.Bytes, mut st: MdState, b: [u8], attr: bool) {
+    let n = b.len()
+    let pos: u64 = 0
+    let i: u64 = 0
+    let mark = st.esc_mark
+    let ml = mark.len()
+    let lmark = st.lbl_mark
+    let ll = lmark.len()
+    while i < n {
+        if ml > 0 && md_marker_at(b, i, mark) {
+            if i > pos {
+                if attr { md_escape_attr_st(mut out, mut st, b[pos..i]) } else { md_escape_body(mut out, mut st, b[pos..i]) }
+            }
+            out.push_byte('[')
+            st.end_newline = false
+            md_check_cap(mut st, out.len())
+            if st.overflow { return }
+            i += ml
+            pos = i
+            continue
+        }
+        if ll > 0 && md_marker_at(b, i, lmark) {
+            if md_label_token_str(b, i, lmark) is .Some((raw, used)) {
+                let norm = md_normalize_label(raw)
+                let key = md_lower(norm)
+                let matched = st.fn_lookup.contains(key)
+                if i > pos {
+                    if attr { md_escape_attr_st(mut out, mut st, b[pos..i]) } else { md_escape_body(mut out, mut st, b[pos..i]) }
+                }
+                if matched {
+                    let num = md_fn_number(mut st, norm)
+                    if attr {
+                        out.push_byte('[')
+                        out.push_u64(num)
+                        out.push_byte(']')
+                    } else {
+                        let esc = escape_html(norm)
+                        out.push_str("<sup class=\"footnote-reference\"><a href=\"#")
+                        out.push_str(esc)
+                        out.push_str("\">")
+                        out.push_u64(num)
+                        out.push_str("</a></sup>")
+                    }
+                } else {
+                    md_emit_literal_ref(mut out, mut st, raw, attr)
+                }
+                st.end_newline = false
+                if st.overflow { return }
+                md_check_cap(mut st, out.len())
+                if st.overflow { return }
+                i += used
+                pos = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if pos < n {
+        if attr {
+            md_escape_attr_marked(mut out, b[pos..n], mut st)
+            st.end_newline = b[n - 1] == '\n'
+        } else {
+            md_escape_body_marked(mut out, mut st, b[pos..n])
+        }
+        md_check_cap(mut st, out.len())
+    }
+}
+
+fn md_inline_tag_open(tag: md.Tag) -> str {
+    match tag {
+        md.Tag.Em => "<em>",
+        md.Tag.Strong => "<strong>",
+        md.Tag.Del => "<del>",
+    }
+}
+
+fn md_inline_tag_close(tag: md.Tag) -> str {
+    match tag {
+        md.Tag.Em => "</em>",
+        md.Tag.Strong => "</strong>",
+        md.Tag.Del => "</del>",
+    }
+}
+
+fn md_handle_inline(
+    mut out: std.bytes.Bytes,
+    mut st: MdState,
+    mut ic: InlineCtx,
+    src: [u8],
+    ev: md.Inline,
+) {
+    if st.overflow { return }
+    match ev {
+        .Text { text } => md_emit_text(mut out, mut st, text, ic.img_depth > 0),
+        .Code { text } => {
+            if ic.img_depth > 0 {
+                md_escape_attr_marked(mut out, text, mut st)
+                st.end_newline = text.len() > 0 && text[text.len() - 1] == '\n'
+            } else {
+                md_put(mut out, mut st, "<code>")
+                md_escape_body_marked(mut out, mut st, text)
+                md_put(mut out, mut st, "</code>")
+            }
+        },
+        .Html { text } => {
+            if ic.img_depth > 0 {
+                md_escape_attr_marked(mut out, text, mut st)
+                st.end_newline = text.len() > 0 && text[text.len() - 1] == '\n'
+            } else {
+                if st.esc_mark.len() > 0 && md_has_raw_marker(text, st) {
+                    let tmp = std.bytes.Bytes.new()
+                    md_decode_raw_markers(mut tmp, text, st.esc_mark, st.lbl_mark)
+                    md_put_bytes(mut out, mut st, tmp.view_of())
+                } else {
+                    md_put_bytes(mut out, mut st, text)
+                }
+            }
+        },
+        .Autolink { kind, text, safe } => {
+            if ic.img_depth > 0 {
+                // raw_text renders autolinks' label text escaped, without markup.
+                if kind is .Www { md_emit_text(mut out, mut st, text, true) }
+                else {
+                    md_escape_attr(mut out, text)
+                    st.end_newline = text.len() > 0 && text[text.len() - 1] == '\n'
+                }
+            } else {
+                if kind is .Www || !md_autolink_is_angle(mut ic, src, text) {
+                    // pulldown-cmark leaves bare GFM extended autolinks as text.
+                    md_emit_text(mut out, mut st, text, false)
+                } else {
+                    md_put(mut out, mut st, "<a href=\"")
+                    if kind is .Email { md_put(mut out, mut st, "mailto:") }
+                    md_escape_href_marked(mut out, mut st, text)
+                    md_put(mut out, mut st, "\">")
+                    md_escape_body_marked(mut out, mut st, text)
+                    md_put(mut out, mut st, "</a>")
+                }
+            }
+        },
+        .Open { tag } => {
+            if ic.img_depth == 0 {
+                md_put(mut out, mut st, md_inline_tag_open(tag))
+            }
+        },
+        .Close { tag } => {
+            if ic.img_depth == 0 {
+                md_put(mut out, mut st, md_inline_tag_close(tag))
+            }
+        },
+        .Link { dest, title, safe } => {
+            if ic.img_depth == 0 {
+                md_put(mut out, mut st, "<a href=\"")
+                md_escape_href_marked(mut out, mut st, dest)
+                if title is .Some(tt) {
+                    if tt.len() > 0 {
+                        md_put(mut out, mut st, "\" title=\"")
+                        md_escape_attr_marked(mut out, tt, mut st)
+                    }
+                }
+                md_put(mut out, mut st, "\">")
+            }
+        },
+        .EndLink => {
+            if ic.img_depth == 0 { md_put(mut out, mut st, "</a>") }
+        },
+        .Image { dest, title, safe } => {
+            if ic.img_depth > 0 {
+                ic.img_depth += 1
+            } else {
+                ic.img_depth = 1
+                ic.has_title = false
+                ic.title.clear()
+                if title is .Some(tt) {
+                    if tt.len() > 0 {
+                        ic.has_title = true
+                        ic.title.push_bytes(tt)
+                    }
+                }
+                md_put(mut out, mut st, "<img src=\"")
+                md_escape_href_marked(mut out, mut st, dest)
+                md_put(mut out, mut st, "\" alt=\"")
+            }
+        },
+        .EndImage => {
+            if ic.img_depth > 1 {
+                ic.img_depth -= 1
+            } else if ic.img_depth == 1 {
+                if ic.has_title {
+                    md_put(mut out, mut st, "\" title=\"")
+                    md_escape_attr_marked(mut out, ic.title.view_of(), mut st)
+                }
+                md_put(mut out, mut st, "\" />")
+                ic.img_depth = 0
+                ic.has_title = false
+                ic.title.clear()
+            }
+        },
+        .Break { kind } => {
+            if ic.img_depth > 0 {
+                out.push_byte(' ')
+                st.end_newline = false
+            } else if kind is .Soft {
+                md_put(mut out, mut st, "\n")
+            } else {
+                md_put(mut out, mut st, "<br />\n")
+            }
+        },
+    }
+    md_check_cap_out(mut st, out)
+}
+
+fn md_render_inlines(
+    mut out: std.bytes.Bytes,
+    mut st: MdState,
+    mut inl: md.Inlines,
+    text: [u8],
+) {
+    let cands: Vec<(u64, u64)> = []
+    md_find_angle_cands(text, mut cands)
+    let ic = InlineCtx { title: [], cands }
+    inl.parse(text, |ev| {
+        md_handle_inline(mut out, mut st, mut ic, text, ev)
+    })
+}
+
+fn md_render_cell(
+    mut out: std.bytes.Bytes,
+    mut st: MdState,
+    mut inl: md.Inlines,
+    cell: [u8],
+) {
+    let cands: Vec<(u64, u64)> = []
+    md_find_angle_cands(cell, mut cands)
+    let ic = InlineCtx { title: [], cands }
+    inl.parse_cell(cell, |ev| {
+        md_handle_inline(mut out, mut st, mut ic, cell, ev)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Block rendering
+// ---------------------------------------------------------------------------
+
+fn md_put_newline_if_needed(mut out: std.bytes.Bytes, mut st: MdState) {
+    if !st.end_newline {
+        out.push_byte('\n')
+        st.end_newline = true
+    }
+}
+
+fn md_emit_pending_task(mut out: std.bytes.Bytes, mut st: MdState) {
+    if st.task == 2 {
+        md_put(mut out, mut st, "<input disabled=\"\" type=\"checkbox\" checked=\"\"/>\n")
+        st.task = 0
+    } else if st.task == 1 {
+        md_put(mut out, mut st, "<input disabled=\"\" type=\"checkbox\"/>\n")
+        st.task = 0
+    }
+}
+
+fn md_list_open(mut out: std.bytes.Bytes, mut st: MdState, kind: md.ListKind) {
+    if !st.end_newline {
+        out.push_byte('\n')
+        st.end_newline = true
+    }
+    match kind {
+        .Bullet => md_put(mut out, mut st, "<ul>\n"),
+        .Ordered { start } => {
+            if start == 1 {
+                md_put(mut out, mut st, "<ol>\n")
+            } else {
+                out.push_str("<ol start=\"")
+                out.push_u64(start)
+                out.push_str("\">\n")
+                st.end_newline = true
+            }
+        },
+    }
+}
+
+fn md_td_align_suffix(align: md.Align) -> str {
+    match align {
+        .Left => " style=\"text-align: left\"",
+        .Right => " style=\"text-align: right\"",
+        .Center => " style=\"text-align: center\"",
+        .None => "",
+    }
+}
+
+/// Whether the pipe at `at` is escaped by an odd preceding backslash run.
+fn md_table_pipe_escaped(row: [u8], at: u64) -> bool {
+    let mut_bs: u64 = 0
+    let k = at
+    while k > 0 && row[k - 1u64] == '\\' {
+        mut_bs += 1
+        k -= 1
+    }
+    (mut_bs % 2u64) == 1u64
+}
+
+fn md_table_trim_cell(row: [u8], a: u64, b: u64) -> (u64, u64) {
+    let mut_s = a
+    let mut_e = b
+    while mut_s < mut_e && (row[mut_s] == ' ' || row[mut_s] == '\t') { mut_s += 1 }
+    while mut_e > mut_s && (row[mut_e - 1u64] == ' ' || row[mut_e - 1u64] == '\t') { mut_e -= 1 }
+    (mut_s, mut_e)
+}
+
+/// Splits a pipe-table row the way pulldown-cmark does: every unescaped `|`
+/// splits cells, including pipes inside code spans, and `\|` stays in its cell
+/// (later unescaped by the cell inline parser).
+fn md_split_table_line(row: [u8], mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let n = row.len()
+    let mut_s: u64 = 0
+    let mut_e = n
+    while mut_s < mut_e && (row[mut_s] == ' ' || row[mut_s] == '\t') { mut_s += 1 }
+    while mut_e > mut_s && (row[mut_e - 1u64] == ' ' || row[mut_e - 1u64] == '\t') { mut_e -= 1 }
+    if mut_s < mut_e && row[mut_s] == '|' { mut_s += 1 }
+    if mut_e > mut_s && row[mut_e - 1u64] == '|' && !md_table_pipe_escaped(row, mut_e - 1u64) { mut_e -= 1 }
+    let seg = mut_s
+    let p = mut_s
+    while p < mut_e {
+        if row[p] == '|' && !md_table_pipe_escaped(row, p) {
+            let (ca, cb) = md_table_trim_cell(row, seg, p)
+            out.push((ca, cb))
+            seg = p + 1u64
+        }
+        p += 1u64
+    }
+    let (ca, cb) = md_table_trim_cell(row, seg, mut_e)
+    out.push((ca, cb))
+}
+
+fn md_table_header_count(tb: [u8]) -> u64 {
+    let n = tb.len()
+    let nl = std.bytes.find_byte(tb, 0, n, '\n')
+    let end = if nl < n { nl } else { n }
+    let spans: Vec<(u64, u64)> = []
+    md_split_table_line(tb[0..end], mut spans)
+    spans.len()
+}
+
+fn md_render_table(
+    mut out: std.bytes.Bytes,
+    mut st: MdState,
+    mut inl: md.Inlines,
+    tb: [u8],
+    columns: [md.TableColumn],
+    body_at: u64,
+) {
+    let ncols = columns.len()
+    md_put(mut out, mut st, "<table>")
+    md_put(mut out, mut st, "<thead><tr>")
+    for i in 0..ncols {
+        if st.overflow { return }
+        let col = columns[i]
+        md_put(mut out, mut st, "<th")
+        md_put(mut out, mut st, md_td_align_suffix(col.align))
+        md_put(mut out, mut st, ">")
+        let sp = col.cell
+        md_render_cell(mut out, mut st, mut inl, tb[sp.start..sp.end])
+        md_put(mut out, mut st, "</th>")
+    }
+    md_put(mut out, mut st, "</tr></thead><tbody>\n")
+    let n = tb.len()
+    let p = body_at
+    while p < n {
+        if st.overflow { return }
+        // Find the line end.
+        let nl = {
+            let k = p
+            while k < n && tb[k] != '\n' { k += 1 }
+            k
+        }
+        let line = tb[p..nl]
+        let spans: Vec<(u64, u64)> = []
+        md_split_table_line(line, mut spans)
+        md_put(mut out, mut st, "<tr>")
+        for k in 0..ncols {
+            if st.overflow { return }
+            md_put(mut out, mut st, "<td")
+            md_put(mut out, mut st, md_td_align_suffix(columns[k].align))
+            md_put(mut out, mut st, ">")
+            if k < spans.len() {
+                let sp = spans[k]
+                md_render_cell(mut out, mut st, mut inl, line[sp.0..sp.1])
+            }
+            md_put(mut out, mut st, "</td>")
+        }
+        md_put(mut out, mut st, "</tr>\n")
+        p = if nl < n { nl + 1 } else { n }
+    }
+    if st.overflow { return }
+    md_put(mut out, mut st, "</tbody></table>\n")
+}
+
+/// A name byte allowed inside an HTML named character reference.
+fn md_entity_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// Decodes an HTML character reference at `raw[amp]` (`raw[amp] == '&'`) into `out`.
+/// Returns bytes consumed (from `&` through `;`), or 0 if it is not a reference.
+fn md_decode_entity_at(raw: [u8], amp: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = raw.len()
+    if amp >= n || raw[amp] != '&' || amp + 1u64 >= n { return 0 }
+    if raw[amp + 1u64] == '#' {
+        let mut_j = amp + 2u64
+        let hex = mut_j < n && (raw[mut_j] == 'x' || raw[mut_j] == 'X')
+        if hex { mut_j += 1u64 }
+        let ds = mut_j
+        let max_digits: u64 = if hex { 6u64 } else { 7u64 }
+        let base: u32 = if hex { 16u32 } else { 10u32 }
+        let mut_val: u32 = 0u32
+        while mut_j < n && mut_j - ds < max_digits {
+            let d = raw[mut_j]
+            let v: u32 = if d >= '0' && d <= '9' {
+                (d - '0').to_u32()
+            } else if hex && d >= 'a' && d <= 'f' {
+                (d - 'a' + 10u8).to_u32()
+            } else if hex && d >= 'A' && d <= 'F' {
+                (d - 'A' + 10u8).to_u32()
+            } else {
+                999u32
+            }
+            if v >= base { break }
+            mut_val = mut_val * base + v
+            mut_j += 1u64
+        }
+        if mut_j > ds && mut_j < n && raw[mut_j] == ';' {
+            let cp: u32 = if mut_val == 0u32 || mut_val > 0x10FFFFu32 || (mut_val >= 0xD800u32 && mut_val <= 0xDFFFu32) {
+                0xFFFDu32
+            } else {
+                mut_val
+            }
+            let _ = out.push_scalar(cp)
+            return mut_j + 1u64 - amp
+        }
+        return 0
+    }
+    let st = amp + 1u64
+    let lim = if st + MD_ENTITY_MAX_NAME < n { st + MD_ENTITY_MAX_NAME } else { n }
+    let mut_j = st
+    while mut_j < lim && md_entity_name_byte(raw[mut_j]) { mut_j += 1u64 }
+    if mut_j == st || mut_j >= n || raw[mut_j] != ';' { return 0 }
+    let name = std.text.from_utf8_slice(raw[st..mut_j]) ?? ""
+    if md_entity_named(name) is .Some(val) {
+        out.push_str(val)
+        return mut_j + 1u64 - amp
+    }
+    0
+}
+
+/// Decodes a backslash ASCII-punctuation escape or HTML character reference at
+/// `raw[i]` into `out`; returns bytes consumed, or 0 when neither applies.
+fn md_decode_inline_at(raw: [u8], i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = raw.len()
+    if i >= n { return 0 }
+    let c = raw[i]
+    if c == '\\' && i + 1u64 < n && md_is_ascii_punct(raw[i + 1u64]) {
+        out.push_byte(raw[i + 1u64])
+        return 2u64
+    }
+    if c == '&' { return md_decode_entity_at(raw, i, mut out) }
+    0
+}
+
+/// Decodes backslash escapes and HTML character references in a fence info
+/// string, trims ASCII whitespace, and returns the first space-delimited word
+/// (pulldown splits on ASCII space only, after decoding/trimming).
+fn md_fence_lang(raw: [u8]) -> str {
+    // pulldown-cmark trims ASCII whitespace from the raw info string, decodes
+    // escapes/entities, then keeps the bytes before the first ASCII space.
+    let n0 = raw.len()
+    let a = {
+        let k = 0
+        while k < n0 && md_is_ascii_ws_byte(raw[k]) { k += 1 }
+        k
+    }
+    let b = {
+        let k = n0
+        while k > a && md_is_ascii_ws_byte(raw[k - 1u64]) { k -= 1 }
+        k
+    }
+    let dec = std.bytes.Bytes.new()
+    let i = a
+    while i < b {
+        if raw[i] == '\\' || raw[i] == '&' {
+            let used = md_decode_inline_at(raw, i, mut dec)
+            if used > 0 {
+                i += used
+                continue
+            }
+        }
+        dec.push_byte(raw[i])
+        i += 1
+    }
+    let s = dec.to_str() ?? ""
+    let stop = std.bytes.find_byte(dec.view_of(), 0, s.len(), ' ')
+    let end = if stop < s.len() { stop } else { s.len() }
+    if end == 0 { return "" }
+    s[0..end].clone()
+}
+
+/// Emits the literal Markdown text of an unresolved `[^label]` reference:
+/// backslash escapes and entities are decoded, then HTML-escaped.
+fn md_emit_literal_ref(mut out: std.bytes.Bytes, mut st: MdState, raw: str, attr: bool) {
+    let rb = std.bytes.of_str(raw)
+    let src = rb.view_of()
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_byte('[')
+    tmp.push_byte('^')
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        if src[i] == '\\' || src[i] == '&' {
+            let used = md_decode_inline_at(src, i, mut tmp)
+            if used > 0 {
+                i += used
+                continue
+            }
+        }
+        tmp.push_byte(src[i])
+        i += 1
+    }
+    tmp.push_byte(']')
+    if attr {
+        md_escape_attr_st(mut out, mut st, tmp.view_of())
+    } else {
+        md_escape_body(mut out, mut st, tmp.view_of())
+    }
+    st.end_newline = false
+}
+
+fn md_render_fn_def(mut out: std.bytes.Bytes, mut st: MdState, idx: u64) {
+    if idx >= st.fn_defs.len() { return }
+    let label = st.fn_defs[idx].label.clone()
+    let body = st.fn_defs[idx].body.clone()
+    let n = md_fn_number(mut st, label)
+    if !st.end_newline {
+        out.push_byte('\n')
+        st.end_newline = true
+    }
+    let esc = escape_html(label)
+    md_put(mut out, mut st, "<div class=\"footnote-definition\" id=\"${esc}\"><sup class=\"footnote-definition-label\">")
+    out.push_u64(n)
+    st.end_newline = false
+    md_put(mut out, mut st, "</sup>")
+    let pbody = md_protect_escaped_refs(body, st.esc_mark, st.lbl_mark)
+    md_render_body(mut out, pbody, mut st)
+    md_put(mut out, mut st, "</div>\n")
+}
+
+fn md_render_blocks(
+    mut out: std.bytes.Bytes,
+    batch: md.Batch,
+    mut inl: md.Inlines,
+    mut st: MdState,
+) {
+    let events = batch.events
+    let text = batch.text
+    let columns = batch.columns
+    for i in 0..events.len() {
+        if st.overflow { return }
+        match events[i] {
+            .Quote { count } => {
+                for _ in 0..count {
+                    if !st.end_newline { out.push_byte('\n') }
+                    md_put(mut out, mut st, "<blockquote>\n")
+                }
+            },
+            .EndQuote { count } => {
+                for _ in 0..count {
+                    md_put(mut out, mut st, "</blockquote>\n")
+                }
+            },
+            .Item { kind, position, task } => {
+                if position is .First { .. } {
+                    md_list_open(mut out, mut st, kind)
+                }
+                if st.end_newline {
+                    md_put(mut out, mut st, "<li>")
+                } else {
+                    md_put(mut out, mut st, "\n<li>")
+                }
+                if task is .Checked {
+                    st.task = 2
+                } else if task is .Unchecked {
+                    st.task = 1
+                } else {
+                    st.task = 0
+                }
+            },
+            .EndList { kind, count } => {
+                st.task = 0
+                for _ in 0..count {
+                    md_put(mut out, mut st, "</li>\n")
+                    match kind {
+                        .Bullet => md_put(mut out, mut st, "</ul>\n"),
+                        .Ordered { .. } => md_put(mut out, mut st, "</ol>\n"),
+                    }
+                }
+            },
+            .EndItem => {
+                st.task = 0
+                md_put(mut out, mut st, "</li>\n")
+            },
+            .Heading { level, text: sp } => {
+                let digit: u8 = (48 + level).to_u8()
+                if !st.end_newline { out.push_byte('\n') }
+                out.push_str("<h")
+                out.push_byte(digit)
+                out.push_byte('>')
+                st.end_newline = false
+                md_render_inlines(mut out, mut st, mut inl, text[sp.start..sp.end])
+                md_put(mut out, mut st, "</h")
+                out.push_byte(digit)
+                md_put(mut out, mut st, ">\n")
+            },
+            .Para { text: sp, parent } => {
+                let tight = md.is_tight_para(events, i)
+                let inner = text[sp.start..sp.end]
+                if md_sentinel_index(inner, st.fn_mark) is .Some(idx) {
+                    md_render_fn_def(mut out, mut st, idx)
+                    continue
+                }
+                if md_trailing_sentinel(inner, st.fn_mark) is .Some((idx, pe)) && pe > 0 {
+                    if !tight {
+                        if st.end_newline {
+                            md_put(mut out, mut st, "<p>")
+                        } else {
+                            md_put(mut out, mut st, "\n<p>")
+                        }
+                        md_emit_pending_task(mut out, mut st)
+                        md_render_inlines(mut out, mut st, mut inl, inner[0..pe])
+                        md_put(mut out, mut st, "</p>\n")
+                    } else {
+                        md_emit_pending_task(mut out, mut st)
+                        md_render_inlines(mut out, mut st, mut inl, inner[0..pe])
+                    }
+                    md_render_fn_def(mut out, mut st, idx)
+                    continue
+                }
+                if !tight {
+                    if st.end_newline {
+                        md_put(mut out, mut st, "<p>")
+                    } else {
+                        md_put(mut out, mut st, "\n<p>")
+                    }
+                    md_emit_pending_task(mut out, mut st)
+                    md_render_inlines(mut out, mut st, mut inl, inner)
+                    md_put(mut out, mut st, "</p>\n")
+                } else {
+                    md_emit_pending_task(mut out, mut st)
+                    md_render_inlines(mut out, mut st, mut inl, inner)
+                }
+            },
+            .Rule => {
+                if st.end_newline {
+                    md_put(mut out, mut st, "<hr />\n")
+                } else {
+                    md_put(mut out, mut st, "\n<hr />\n")
+                }
+            },
+            .Code { info: isp, text: tsp } => {
+                if !st.end_newline {
+                    out.push_byte('\n')
+                    st.end_newline = true
+                }
+                let lang = md_fence_lang(text[isp.start..isp.end])
+                if lang.len() == 0 {
+                    md_put(mut out, mut st, "<pre><code>")
+                } else {
+                    md_put(mut out, mut st, "<pre><code class=\"language-")
+                    let esc = escape_html(lang)
+                    md_put(mut out, mut st, esc)
+                    md_put(mut out, mut st, "\">")
+                }
+                md_escape_body_marked(mut out, mut st, text[tsp.start..tsp.end])
+                md_put(mut out, mut st, "</code></pre>\n")
+                st.end_newline = true
+            },
+            .Raw { text: sp } => {
+                let raw = text[sp.start..sp.end]
+                if st.esc_mark.len() > 0 && md_has_raw_marker(raw, st) {
+                    let tmp = std.bytes.Bytes.new()
+                    md_decode_raw_markers(mut tmp, raw, st.esc_mark, st.lbl_mark)
+                    md_put_bytes(mut out, mut st, tmp.view_of())
+                } else {
+                    md_put_bytes(mut out, mut st, raw)
+                }
+            },
+            .Table { text: sp, layout } => {
+                let tb = text[sp.start..sp.end]
+                let cols = columns[layout.start..layout.end]
+                if md_table_header_count(tb) != cols.len() {
+                    // pulldown-cmark splits header cells blindly; a pipe inside a
+                    // header code span leaves the table unrecognized (a paragraph).
+                    let mut_tb_len = tb.len()
+                    while mut_tb_len > 0 && (tb[mut_tb_len - 1u64] == '\n' || tb[mut_tb_len - 1u64] == '\r') {
+                        mut_tb_len -= 1
+                    }
+                    if st.end_newline {
+                        md_put(mut out, mut st, "<p>")
+                    } else {
+                        md_put(mut out, mut st, "\n<p>")
+                    }
+                    md_emit_pending_task(mut out, mut st)
+                    md_render_inlines(mut out, mut st, mut inl, tb[0..mut_tb_len])
+                    md_put(mut out, mut st, "</p>\n")
+                    continue
+                }
+                md_render_table(mut out, mut st, mut inl, tb, cols, layout.body)
+            },
+        }
+    }
+}
+
+fn md_render_body(mut out: std.bytes.Bytes, src: str, mut st: MdState) {
+    if src.len() >= 3 && src.byte(0) == 0xEF && src.byte(1) == 0xBB && src.byte(2) == 0xBF {
+        // pkg/md strips a leading BOM; pulldown-cmark keeps it as text. A
+        // leading blank line stops pkg/md from seeing the bytes at offset 0.
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte('\n')
+        buf.push_str(src)
+        let fixed = buf.to_str() ?? ""
+        md.parse_events(fixed, .Gfm, |batch, mut inl| {
+            md_render_blocks(mut out, batch, mut inl, mut st)
+        })
+        return
+    }
+    md.parse_events(src, .Gfm, |batch, mut inl| {
+        md_render_blocks(mut out, batch, mut inl, mut st)
+    })
+}
+
+pub fn render_markdown(src: str) -> str fails { file_converter.ConvertError } {
+    let norm = md_normalize_newlines(src)
+    let fn_mark = md_pick_mark(norm)
+    let st = MdState {
+        fn_nums: Map.new(),
+        fn_lookup: Map.new(),
+        fn_alias: Map.new(),
+        fn_defs: [],
+        fn_mark,
+        esc_mark: "${fn_mark}E",
+        lbl_mark: "${fn_mark}L",
+    }
+    let main_src = md_extract_footnotes(norm, mut st)
+    let protected = md_protect_escaped_refs(main_src, st.esc_mark, st.lbl_mark)
+    let out = std.bytes.Bytes.new()
+    md_render_body(mut out, protected, mut st)
+    if st.overflow || out.len() > MAX_OUTPUT_BYTES {
+        fail file_converter.convert_error("Output is too large")
+    }
+    out.to_str() ?? ""
+}

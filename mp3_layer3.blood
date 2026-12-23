@@ -1,0 +1,784 @@
+namespace file_converter.mp3
+
+// Scalefactor length selection for MPEG-1 Layer III (clause 2.4.2.7, scalefac_compress).
+priv const SLEN1: [u8; 16] = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+priv const SLEN2: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+
+priv const INV_SQRT2: f64 = 0.70710678118654752440
+priv const I0_A: f64 = 0.70710678118654752440
+priv const I0_B: f64 = 0.84089641525371454303
+
+/// Per-stream Layer III state: overlap-add buffers and synthesis filterbanks.
+pub struct L3State {
+    ovl: [f64; 1152]
+    syn: SynthState
+}
+
+pub fn layer3_state_new() -> L3State {
+    L3State {
+        ovl: [0.0; 1152],
+        syn: synth_state_new(),
+    }
+}
+
+priv fn pow43_val(isv: i32) -> f64 {
+    let a = if isv < 0 { -isv } else { isv }
+    a.to_f64().pow(4.0f64 / 3.0f64)
+}
+
+/// Requantizes one spectral value: sign(is)*|is|^(4/3)*2^(e4/4).
+priv fn requant(isv: i32, e4: i32) -> f64 {
+    if isv == 0 { return 0.0 }
+    let idx_i = e4 + 512
+    let idx: u64 = if idx_i < 0 { 0 } else if idx_i > 1023 { 1023 } else { idx_i.to_u64() }
+    let mag = pow43_val(isv) * POW2Q[idx]
+    if isv < 0 { -mag } else { mag }
+}
+
+/// Decodes one Huffman symbol from a binary code tree.
+/// Returns (symbol, new_pos, status): status 0 ok, 1 bit budget exhausted, 2 invalid.
+priv fn tree_decode(md: MainData, mut vpos: u64, end: u64, root: i32) -> (i32, u64, u8) {
+    let node = root
+    let steps: u64 = 0
+    while node >= 0 {
+        if vpos >= end { return (-1, vpos, 1) }
+        let b = md_bit(md, vpos)
+        vpos += 1
+        if b == 0 {
+            node = H_LEFT[node.to_u64()]
+        } else {
+            node = H_RIGHT[node.to_u64()]
+        }
+        steps += 1
+        if steps > 24 { return (-1, vpos, 2) }
+    }
+    (-node - 1, vpos, 0)
+}
+
+/// Decodes one Huffman pair (x, y). Returns (x, y, new_pos, status).
+priv fn pair_decode(md: MainData, mut vpos: u64, end: u64, tsel: u8) -> (i32, i32, u64, u8) {
+    if tsel == 0 { return (0, 0, vpos, 0) }
+    let root = H_ROOT[tsel.to_u64()]
+    if root < 0 { return (0, 0, vpos, 2) }
+    let (sym, np, st) = tree_decode(md, mut vpos, end, root)
+    vpos = np
+    if st != 0 { return (0, 0, vpos, st) }
+    let x: i32 = sym & 15
+    let y: i32 = (sym >> 4) & 15
+    let lb: u64 = H_LINBITS[tsel.to_u64()].to_u64()
+    if x == 15 && lb > 0 {
+        if vpos + lb > end { return (0, 0, vpos, 1) }
+        x = 15 + md_read(md, vpos, lb).to_i32()
+        vpos += lb
+    }
+    if x != 0 {
+        if vpos >= end { return (0, 0, vpos, 1) }
+        let sg = md_bit(md, vpos)
+        vpos += 1
+        if sg != 0 { x = -x }
+    }
+    if y == 15 && lb > 0 {
+        if vpos + lb > end { return (0, 0, vpos, 1) }
+        y = 15 + md_read(md, vpos, lb).to_i32()
+        vpos += lb
+    }
+    if y != 0 {
+        if vpos >= end { return (0, 0, vpos, 1) }
+        let sg = md_bit(md, vpos)
+        vpos += 1
+        if sg != 0 { y = -y }
+    }
+    (x, y, vpos, 0)
+}
+
+/// Position in Huffman value order where a scalefactor band group `idx` starts.
+priv fn band_pos(idx: u64, bt: u8, mixed: bool, lstart: [u64], sstart: [u64], swidth: [u64]) -> u64 {
+    if idx == 0 { return 0 }
+    if bt != 2 {
+        if idx >= 22 { return 576 }
+        return lstart[idx]
+    }
+    if !mixed {
+        let sfb = idx / 3
+        if sfb >= 13 { return 576 }
+        let w = idx % 3
+        return 3 * sstart[sfb] + w * swidth[sfb]
+    }
+    if idx < 8 {
+        return lstart[idx]
+    }
+    let j = idx - 8
+    let sfb = 3 + j / 3
+    if sfb >= 13 { return 576 }
+    let w = j % 3
+    36 + 3 * (sstart[sfb] - 12) + w * swidth[sfb]
+}
+
+/// Requantizes, reorders, stereo-processes, and synthesizes one Layer III frame.
+pub fn decode_layer3_frame(
+    data: [u8],
+    hdr: Header,
+    frame_pos: u64,
+    ds: u64,
+    md: MainData,
+    mut state: L3State,
+    mut out: Vec<f32>,
+) {
+    let mpeg1 = hdr.version == 3
+    let nch: u64 = hdr.channels.to_u64()
+    let ngr: u64 = if mpeg1 { 2 } else { 1 }
+    let cur_len = frame_pos + hdr.frame_len - ds
+    let total_before = if md.total >= cur_len { md.total - cur_len } else { 0 }
+
+    // ---- side information ----
+    let sp: u64 = frame_pos * 8 + 32 + (if hdr.crc { 16 } else { 0 })
+    let mdb: u64 = read_bits_at(data, mut sp, if mpeg1 { 9 } else { 8 })
+    if mpeg1 {
+        let _priv = read_bits_at(data, mut sp, if nch == 1 { 5 } else { 3 })
+    } else {
+        let _priv = read_bits_at(data, mut sp, if nch == 1 { 1 } else { 2 })
+    }
+    let scfsi: [u8; 8] = [0; 8]
+    if mpeg1 {
+        for ch in 0u64..nch {
+            for b in 0u64..4 {
+                scfsi[ch * 4 + b] = read_bits_at(data, mut sp, 1).to_u8()
+            }
+        }
+    }
+    let part2_3: [u32; 4] = [0; 4]
+    let big_values: [u32; 4] = [0; 4]
+    let global_gain: [u32; 4] = [0; 4]
+    let sfc_comp: [u32; 4] = [0; 4]
+    let block_type: [u8; 4] = [0; 4]
+    let mixed_f: [u8; 4] = [0; 4]
+    let table_sel: [u8; 12] = [0; 12]
+    let sub_gain: [u8; 12] = [0; 12]
+    let region0: [u8; 4] = [0; 4]
+    let region1: [u8; 4] = [0; 4]
+    let scalefac_scale: [u8; 4] = [0; 4]
+    let count1_sel: [u8; 4] = [0; 4]
+    let preflag: [u8; 4] = [0; 4]
+    let blocksplit_f: [u8; 4] = [0; 4]
+    let intensity_scale: [u8; 4] = [0; 4]
+    for gr in 0u64..ngr {
+        for ch in 0u64..nch {
+            let gi = gr * 2 + ch
+            part2_3[gi] = read_bits_at(data, mut sp, 12).to_u32()
+            big_values[gi] = read_bits_at(data, mut sp, 9).to_u32()
+            global_gain[gi] = read_bits_at(data, mut sp, 8).to_u32()
+            sfc_comp[gi] = read_bits_at(data, mut sp, if mpeg1 { 4 } else { 9 }).to_u32()
+            let wsf = read_bits_at(data, mut sp, 1)
+            if wsf != 0 {
+                blocksplit_f[gi] = 1
+                let bt = read_bits_at(data, mut sp, 2).to_u8()
+                block_type[gi] = bt
+                mixed_f[gi] = read_bits_at(data, mut sp, 1).to_u8()
+                table_sel[gi * 3] = read_bits_at(data, mut sp, 5).to_u8()
+                table_sel[gi * 3 + 1] = read_bits_at(data, mut sp, 5).to_u8()
+                table_sel[gi * 3 + 2] = 0
+                for w in 0u64..3 { sub_gain[gi * 3 + w] = read_bits_at(data, mut sp, 3).to_u8() }
+                region0[gi] = if bt == 2 && mixed_f[gi] == 0 { 8 } else { 7 }
+                region1[gi] = 0
+            } else {
+                blocksplit_f[gi] = 0
+                block_type[gi] = 0
+                mixed_f[gi] = 0
+                table_sel[gi * 3] = read_bits_at(data, mut sp, 5).to_u8()
+                table_sel[gi * 3 + 1] = read_bits_at(data, mut sp, 5).to_u8()
+                table_sel[gi * 3 + 2] = read_bits_at(data, mut sp, 5).to_u8()
+                region0[gi] = read_bits_at(data, mut sp, 4).to_u8()
+                region1[gi] = read_bits_at(data, mut sp, 3).to_u8()
+            }
+            preflag[gi] = if mpeg1 { read_bits_at(data, mut sp, 1).to_u8() } else { 0 }
+            scalefac_scale[gi] = read_bits_at(data, mut sp, 1).to_u8()
+            count1_sel[gi] = read_bits_at(data, mut sp, 1).to_u8()
+        }
+    }
+
+    // ---- scalefactor band tables ----
+    let sfb_idx: u64 = if hdr.version == 3 {
+        if hdr.sample_index == 0 { 0 } else if hdr.sample_index == 1 { 1 } else { 2 }
+    } else if hdr.version == 2 {
+        if hdr.sample_index == 0 { 4 } else if hdr.sample_index == 1 { 5 } else { 3 }
+    } else {
+        // MPEG-2.5: 11.025/12 kHz reuse the 16 kHz band table; 8 kHz has no
+        // table in ISO/IEC 13818-3 and is rejected by the stream prober.
+        3
+    }
+    let lwidth: [u64; 22] = [0; 22]
+    let swidth: [u64; 13] = [0; 13]
+    for b in 0u64..22 { lwidth[b] = SFB_LONG[sfb_idx * 22 + b].to_u64() }
+    for b in 0u64..13 { swidth[b] = SFB_SHORT[sfb_idx * 13 + b].to_u64() }
+    let lstart: [u64; 23] = [0; 23]
+    let sstart: [u64; 14] = [0; 14]
+    for b in 0u64..22 { lstart[b + 1] = lstart[b] + lwidth[b] }
+    for b in 0u64..13 { sstart[b + 1] = sstart[b] + swidth[b] }
+
+    let mpos: u64 = if total_before >= mdb { (total_before - mdb) * 8 } else { 0 }
+
+    let is_all: [i32; 1152] = [0; 1152]
+    let xr_all: [f64; 1152] = [0.0; 1152]
+    let sf_long_cur: [i32; 44] = [0; 44]
+    let sf_short_cur: [i32; 84] = [0; 84]
+    let sf_long0: [i32; 44] = [0; 44]
+    let sub_all: [f64; 1152] = [0.0; 1152]
+    let nz: [u64; 2] = [0; 2]
+    let ybuf: [f64; 36] = [0.0; 36]
+    let ys: [f64; 36] = [0.0; 36]
+    let out0: [f32; 32] = [0.0; 32]
+    let out1: [f32; 32] = [0.0; 32]
+
+    for gr in 0u64..ngr {
+        // ---------- decode side info data + scalefactors + Huffman per channel ----------
+        for ch in 0u64..nch {
+            let gi = gr * 2 + ch
+            let bt = block_type[gi]
+            let mix = mixed_f[gi] != 0
+            let ch_start = mpos
+            let is_off = ch * 576
+            let sfl_off = ch * 22
+            let sfs_off = ch * 42
+            for i in 0u64..576 { is_all[is_off + i] = 0 }
+            for i in 0u64..22 { sf_long_cur[sfl_off + i] = 0 }
+            for i in 0u64..42 { sf_short_cur[sfs_off + i] = 0 }
+
+            if mpeg1 {
+                let comp = sfc_comp[gi].to_u64() & 15
+                let sl1 = SLEN1[comp].to_u64()
+                let sl2 = SLEN2[comp].to_u64()
+                if bt != 2 {
+                    for band in 0u64..21 {
+                        let grp = if band < 6 { 0 } else if band < 11 { 1 } else if band < 16 { 2 } else { 3 }
+                        if gr == 0 || scfsi[ch * 4 + grp] == 0 {
+                            let l = if band < 11 { sl1 } else { sl2 }
+                            let v = if l > 0 { read_bits_at_v(md, mut mpos, l).to_i32() } else { 0 }
+                            sf_long_cur[sfl_off + band] = v
+                        } else {
+                            sf_long_cur[sfl_off + band] = sf_long0[sfl_off + band]
+                        }
+                    }
+                } else if !mix {
+                    for sfb in 0u64..12 {
+                        let l = if sfb < 6 { sl1 } else { sl2 }
+                        for w in 0u64..3 {
+                            let v = if l > 0 { read_bits_at_v(md, mut mpos, l).to_i32() } else { 0 }
+                            sf_short_cur[sfs_off + sfb * 3 + w] = v
+                        }
+                    }
+                } else {
+                    for band in 0u64..8 {
+                        let v = if sl1 > 0 { read_bits_at_v(md, mut mpos, sl1).to_i32() } else { 0 }
+                        sf_long_cur[sfl_off + band] = v
+                    }
+                    for sfb in 3u64..12 {
+                        let l = if sfb < 6 { sl1 } else { sl2 }
+                        for w in 0u64..3 {
+                            let v = if l > 0 { read_bits_at_v(md, mut mpos, l).to_i32() } else { 0 }
+                            sf_short_cur[sfs_off + sfb * 3 + w] = v
+                        }
+                    }
+                }
+            } else {
+                // MPEG-2 LSF scalefactors (ISO/IEC 13818-3 clause 2.4.3.2).
+                let int_ch = hdr.mode == 1 && (hdr.mode_ext & 1) != 0 && ch == 1
+                let raw = sfc_comp[gi]
+                let sfc: u32 = if int_ch {
+                    intensity_scale[gi] = (raw & 1).to_u8()
+                    raw >> 1
+                } else {
+                    intensity_scale[gi] = 0
+                    raw
+                }
+                let sl: [u64; 4] = [0; 4]
+                let cnt: [u64; 4] = [0; 4]
+                let nr: u64 = 4
+                let pre: u8 = 0
+                if !int_ch {
+                    if sfc < 400 {
+                        sl[0] = ((sfc >> 4) / 5).to_u64()
+                        sl[1] = ((sfc >> 4) % 5).to_u64()
+                        sl[2] = ((sfc % 16) >> 2).to_u64()
+                        sl[3] = (sfc % 4).to_u64()
+                        if bt != 2 { cnt = [6, 5, 5, 5] } else if !mix { cnt = [9, 9, 9, 9] } else { cnt = [6, 9, 9, 9] }
+                    } else if sfc < 500 {
+                        let r = sfc - 400
+                        sl[0] = ((r >> 2) / 5).to_u64()
+                        sl[1] = ((r >> 2) % 5).to_u64()
+                        sl[2] = (r % 4).to_u64()
+                        sl[3] = 0
+                        if bt != 2 { cnt = [6, 5, 7, 3] } else if !mix { cnt = [9, 9, 12, 6] } else { cnt = [6, 9, 12, 6] }
+                    } else {
+                        let r = sfc - 500
+                        sl[0] = (r / 3).to_u64()
+                        sl[1] = (r % 3).to_u64()
+                        sl[2] = 0
+                        sl[3] = 0
+                        nr = 2
+                        pre = 1
+                        if bt != 2 { cnt = [11, 10, 0, 0] } else if !mix { cnt = [18, 18, 0, 0] } else { cnt = [15, 18, 0, 0] }
+                    }
+                } else {
+                    if sfc < 180 {
+                        sl[0] = (sfc / 36).to_u64()
+                        sl[1] = ((sfc % 36) / 6).to_u64()
+                        sl[2] = ((sfc % 36) % 6).to_u64()
+                        sl[3] = 0
+                        nr = 3
+                        if bt != 2 { cnt = [7, 7, 7, 0] } else if !mix { cnt = [12, 12, 12, 0] } else { cnt = [6, 15, 12, 0] }
+                    } else if sfc < 244 {
+                        let r = sfc - 180
+                        sl[0] = ((r % 64) >> 4).to_u64()
+                        sl[1] = ((r % 16) >> 2).to_u64()
+                        sl[2] = (r % 4).to_u64()
+                        sl[3] = 0
+                        if bt != 2 { cnt = [6, 6, 6, 3] } else if !mix { cnt = [12, 9, 9, 6] } else { cnt = [6, 12, 9, 6] }
+                    } else {
+                        let r = if sfc > 255 { 11 } else { sfc - 244 }
+                        sl[0] = (r / 3).to_u64()
+                        sl[1] = (r % 3).to_u64()
+                        sl[2] = 0
+                        sl[3] = 0
+                        nr = 3
+                        if bt != 2 { cnt = [8, 8, 5, 0] } else if !mix { cnt = [15, 12, 9, 0] } else { cnt = [6, 18, 9, 0] }
+                    }
+                }
+                preflag[gi] = pre
+                let vi: u64 = 0
+                for pi in 0u64..nr {
+                    for _j in 0u64..cnt[pi] {
+                        let l = sl[pi]
+                        let v = if l > 0 { read_bits_at_v(md, mut mpos, l).to_i32() } else { 0 }
+                        if bt != 2 {
+                            if vi < 21 { sf_long_cur[sfl_off + vi] = v }
+                        } else if !mix {
+                            if vi < 36 {
+                                let sfb = vi / 3
+                                let w = vi % 3
+                                sf_short_cur[sfs_off + sfb * 3 + w] = v
+                            }
+                        } else {
+                            if vi < 6 {
+                                sf_long_cur[sfl_off + vi] = v
+                            } else if vi < 33 {
+                                let j = vi - 6
+                                let sfb = 3 + j / 3
+                                let w = j % 3
+                                sf_short_cur[sfs_off + sfb * 3 + w] = v
+                            }
+                        }
+                        vi += 1
+                    }
+                }
+            }
+
+            // Huffman data for this channel.
+            let huff_end = ch_start + part2_3[gi].to_u64()
+            if huff_end < mpos { huff_end = mpos }
+            let npairs: u64 = if big_values[gi] > 288 { 288 } else { big_values[gi].to_u64() }
+            let r0 = region0[gi].to_u64()
+            let r1 = region1[gi].to_u64()
+            let reg1 = band_pos(r0 + 1, bt, mix, lstart, sstart, swidth)
+            let reg2 = if blocksplit_f[gi] != 0 { 576 } else { band_pos(r0 + r1 + 2, bt, mix, lstart, sstart, swidth) }
+            let ts0 = table_sel[gi * 3]
+            let ts1 = table_sel[gi * 3 + 1]
+            let ts2 = table_sel[gi * 3 + 2]
+            let vi: u64 = 0
+            let ok = for _pi in 0u64..npairs {
+                let tsel = if vi < reg1 { ts0 } else if vi < reg2 { ts1 } else { ts2 }
+                let (x, y, np, status) = pair_decode(md, mut mpos, huff_end, tsel)
+                mpos = np
+                if status != 0 { break false }
+                is_all[is_off + vi] = x
+                is_all[is_off + vi + 1] = y
+                vi += 2
+            } else { true }
+            let quads: u64 = 0
+            while ok && mpos < huff_end && vi + 4 <= 576 {
+                let save = mpos
+                let val: u32 = 0
+                let overrun = false
+                if count1_sel[gi] == 0 {
+                    let (sym, np, status) = tree_decode(md, mut mpos, huff_end, C1_ROOT)
+                    mpos = np
+                    if status == 1 {
+                        overrun = true
+                    } else if status != 0 {
+                        ok = false
+                        break
+                    } else {
+                        val = sym.to_u32()
+                    }
+                } else {
+                    if mpos + 4 > huff_end {
+                        overrun = true
+                    } else {
+                        val = ((~md_read(md, mpos, 4)) & 15).to_u32()
+                        mpos += 4
+                    }
+                }
+                if overrun { mpos = save; break }
+                let v0: i32 = 0
+                let v1: i32 = 0
+                let v2: i32 = 0
+                let v3: i32 = 0
+                let bad = for b in 0u64..4 {
+                    let mag = ((val >> (3 - b).to_u32()) & 1) != 0
+                    let s: i32 = 0
+                    if mag {
+                        if mpos >= huff_end { break true }
+                        let sg = md_bit(md, mpos)
+                        mpos += 1
+                        if sg != 0 { s = -1 } else { s = 1 }
+                    }
+                    if b == 0 { v0 = s } else if b == 1 { v1 = s } else if b == 2 { v2 = s } else { v3 = s }
+                } else { false }
+                if bad { mpos = save; break }
+                is_all[is_off + vi] = v0
+                is_all[is_off + vi + 1] = v1
+                is_all[is_off + vi + 2] = v2
+                is_all[is_off + vi + 3] = v3
+                vi += 4
+                quads += 1
+            }
+            mpos = huff_end
+            nz[ch] = if 2 * npairs + 4 * quads > 576 { 576 } else { 2 * npairs + 4 * quads }
+            if gr == 0 {
+                for b in 0u64..22 { sf_long0[sfl_off + b] = sf_long_cur[sfl_off + b] }
+            }
+        }
+
+        // ---------- requantize + reorder ----------
+        for ch in 0u64..nch {
+            let gi = gr * 2 + ch
+            let bt = block_type[gi]
+            let mix = mixed_f[gi] != 0
+            let gg = global_gain[gi].to_i32()
+            let scs = scalefac_scale[gi].to_i32()
+            let pre = preflag[gi] != 0 && bt != 2
+            let is_off = ch * 576
+            let xr_off = ch * 576
+            let sfl_off = ch * 22
+            let sfs_off = ch * 42
+            let sfk = 1 + scs
+            if bt != 2 {
+                for b in 0u64..22 {
+                    let sf = if b < 21 { sf_long_cur[sfl_off + b] } else { 0 }
+                    let pt: i32 = if pre && b < 21 { PRETAB[b].to_i32() } else { 0 }
+                    let e4 = gg - 210 - 2 * sfk * (sf + pt)
+                    let st_i = lstart[b]
+                    let en_i = lstart[b + 1]
+                    for i in st_i..en_i {
+                        xr_all[xr_off + i] = requant(is_all[is_off + i], e4)
+                    }
+                }
+            } else if mix {
+                // Lower long part: bands covering the first 36 lines (8 MPEG-1 / 6 LSF bands).
+                let b = 0u64
+                while b < 22 && lstart[b] < 36 {
+                    let sf = if b < 21 { sf_long_cur[sfl_off + b] } else { 0 }
+                    let e4 = gg - 210 - 2 * sfk * sf
+                    let st_i = lstart[b]
+                    let en_i = lstart[b + 1]
+                    if en_i > 36 { en_i = 36 }
+                    for i in st_i..en_i {
+                        xr_all[xr_off + i] = requant(is_all[is_off + i], e4)
+                    }
+                    b += 1
+                }
+                let src: u64 = 36
+                for sfb in 3u64..13 {
+                    let bst = sstart[sfb]
+                    let wd = swidth[sfb]
+                    for w in 0u64..3 {
+                        let sg = sub_gain[gi * 3 + w].to_i32()
+                        for j in 0u64..wd {
+                            let sf = if sfb < 12 { sf_short_cur[sfs_off + sfb * 3 + w] } else { 0 }
+                            let e4 = gg - 210 - 8 * sg - 2 * sfk * sf
+                            let v = if src < 576 { is_all[is_off + src] } else { 0 }
+                            xr_all[xr_off + 3 * (bst + j) + w] = requant(v, e4)
+                            src += 1
+                        }
+                    }
+                }
+            } else {
+                let src: u64 = 0
+                for sfb in 0u64..13 {
+                    let bst = sstart[sfb]
+                    let wd = swidth[sfb]
+                    for w in 0u64..3 {
+                        let sg = sub_gain[gi * 3 + w].to_i32()
+                        for j in 0u64..wd {
+                            let sf = if sfb < 12 { sf_short_cur[sfs_off + sfb * 3 + w] } else { 0 }
+                            let e4 = gg - 210 - 8 * sg - 2 * sfk * sf
+                            let v = if src < 576 { is_all[is_off + src] } else { 0 }
+                            xr_all[xr_off + 3 * (bst + j) + w] = requant(v, e4)
+                            src += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- stereo processing (MS and intensity) ----------
+        if nch == 2 {
+            let mext = hdr.mode_ext
+            let joint = hdr.mode == 1
+            let ms = joint && (mext & 2) != 0
+            let inten = joint && (mext & 1) != 0
+            let gi1 = gr * 2 + 1
+            let bt = block_type[gi1]
+            let mix = mixed_f[gi1] != 0
+            let nzr = nz[1]
+            let int_scale = intensity_scale[gi1]
+            let sfs_off = 42u64
+            if ms || inten {
+                if !inten {
+                    for i in 0u64..576 {
+                        let l = xr_all[i]
+                        let r = xr_all[576 + i]
+                        xr_all[i] = (l + r) * INV_SQRT2
+                        xr_all[576 + i] = (l - r) * INV_SQRT2
+                    }
+                } else if bt != 2 {
+                    for b in 0u64..22 {
+                        let bst = lstart[b]
+                        let en = lstart[b + 1]
+                        let do_int = false
+                        let kl: f64 = 1.0
+                        let kr: f64 = 1.0
+                        if bst >= nzr {
+                            let ipos = sf_long_cur[22 + b]
+                            let valid = if mpeg1 { ipos >= 0 && ipos < 7 } else { ipos >= 0 && ipos < 15 }
+                            if valid {
+                                do_int = true
+                                if mpeg1 {
+                                    let ratio = TAN_INTENSITY[ipos.to_u64()]
+                                    kl = ratio / (1.0 + ratio)
+                                    kr = 1.0 / (1.0 + ratio)
+                                } else {
+                                    if ipos == 0 {
+                                        kl = 1.0
+                                        kr = 1.0
+                                    } else if (ipos & 1) != 0 {
+                                        let i0 = if int_scale != 0 { I0_A } else { I0_B }
+                                        kl = i0.pow(((ipos + 1) / 2).to_f64())
+                                        kr = 1.0
+                                    } else {
+                                        let i0 = if int_scale != 0 { I0_A } else { I0_B }
+                                        kl = 1.0
+                                        kr = i0.pow((ipos / 2).to_f64())
+                                    }
+                                }
+                            }
+                        }
+                        for i in bst..en {
+                            if do_int {
+                                let l = xr_all[i]
+                                xr_all[i] = l * kl
+                                xr_all[576 + i] = l * kr
+                            } else if ms {
+                                let l = xr_all[i]
+                                let r = xr_all[576 + i]
+                                xr_all[i] = (l + r) * INV_SQRT2
+                                xr_all[576 + i] = (l - r) * INV_SQRT2
+                            }
+                        }
+                    }
+                } else {
+                    // Short blocks (including mixed): long part first for mixed.
+                    if mix {
+                        let b = 0u64
+                        while b < 22 && lstart[b] < 36 {
+                            let bst = lstart[b]
+                            let en_raw = lstart[b + 1]
+                            let en = if en_raw > 36 { 36 } else { en_raw }
+                            let do_int = false
+                            let kl: f64 = 1.0
+                            let kr: f64 = 1.0
+                            if bst >= nzr {
+                                let ipos = sf_long_cur[22 + b]
+                                let valid = if mpeg1 { ipos >= 0 && ipos < 7 } else { ipos >= 0 && ipos < 15 }
+                                if valid {
+                                    do_int = true
+                                    if mpeg1 {
+                                        let ratio = TAN_INTENSITY[ipos.to_u64()]
+                                        kl = ratio / (1.0 + ratio)
+                                        kr = 1.0 / (1.0 + ratio)
+                                    } else if ipos == 0 {
+                                        kl = 1.0
+                                        kr = 1.0
+                                    } else if (ipos & 1) != 0 {
+                                        let i0 = if int_scale != 0 { I0_A } else { I0_B }
+                                        kl = i0.pow(((ipos + 1) / 2).to_f64())
+                                        kr = 1.0
+                                    } else {
+                                        let i0 = if int_scale != 0 { I0_A } else { I0_B }
+                                        kl = 1.0
+                                        kr = i0.pow((ipos / 2).to_f64())
+                                    }
+                                }
+                            }
+                            for i in bst..en {
+                                if do_int {
+                                    let l = xr_all[i]
+                                    xr_all[i] = l * kl
+                                    xr_all[576 + i] = l * kr
+                                } else if ms {
+                                    let l = xr_all[i]
+                                    let r = xr_all[576 + i]
+                                    xr_all[i] = (l + r) * INV_SQRT2
+                                    xr_all[576 + i] = (l - r) * INV_SQRT2
+                                }
+                            }
+                            b += 1
+                        }
+                    }
+                    let sfb_first: u64 = if mix { 3 } else { 0 }
+                    for sfb in sfb_first..13 {
+                        let bst = sstart[sfb]
+                        let wd = swidth[sfb]
+                        for w in 0u64..3 {
+                            let gstart: u64 = if mix {
+                                36 + 3 * (bst - 12) + w * wd
+                            } else {
+                                3 * bst + w * wd
+                            }
+                            let do_int = false
+                            let kl: f64 = 1.0
+                            let kr: f64 = 1.0
+                            if gstart >= nzr {
+                                let ipos = sf_short_cur[sfs_off + sfb * 3 + w]
+                                let valid = if mpeg1 { ipos >= 0 && ipos < 7 } else { ipos >= 0 && ipos < 15 }
+                                if valid {
+                                    do_int = true
+                                    if mpeg1 {
+                                        let ratio = TAN_INTENSITY[ipos.to_u64()]
+                                        kl = ratio / (1.0 + ratio)
+                                        kr = 1.0 / (1.0 + ratio)
+                                    } else {
+                                        if ipos == 0 {
+                                            kl = 1.0
+                                            kr = 1.0
+                                        } else if (ipos & 1) != 0 {
+                                            let i0 = if int_scale != 0 { I0_A } else { I0_B }
+                                            kl = i0.pow(((ipos + 1) / 2).to_f64())
+                                            kr = 1.0
+                                        } else {
+                                            let i0 = if int_scale != 0 { I0_A } else { I0_B }
+                                            kl = 1.0
+                                            kr = i0.pow((ipos / 2).to_f64())
+                                        }
+                                    }
+                                }
+                            }
+                            for j in 0u64..wd {
+                                let idx = 3 * (bst + j) + w
+                                if do_int {
+                                    let l = xr_all[idx]
+                                    xr_all[idx] = l * kl
+                                    xr_all[576 + idx] = l * kr
+                                } else if ms {
+                                    let l = xr_all[idx]
+                                    let r = xr_all[576 + idx]
+                                    xr_all[idx] = (l + r) * INV_SQRT2
+                                    xr_all[576 + idx] = (l - r) * INV_SQRT2
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- alias reduction, IMDCT, windowing, overlap-add ----------
+        for ch in 0u64..nch {
+            let gi = gr * 2 + ch
+            let bt = block_type[gi]
+            let mix = mixed_f[gi] != 0
+            let xr_off = ch * 576
+            let sub_off = ch * 576
+            let ovl_off = ch * 576
+            if bt != 2 || mix {
+                // Mixed blocks have long transforms in subbands 0 and 1, with
+                // the normal alias butterfly at their shared boundary (sb=1).
+                let sb_lo: u64 = if bt == 2 { 1 } else { 1 }
+                let sb_hi: u64 = if bt == 2 { 2 } else { 32 }
+                for sb in sb_lo..sb_hi {
+                    for i in 0u64..8 {
+                        let ia = 18 * sb - 1 - i
+                        let ib = 18 * sb + i
+                        let a = xr_all[xr_off + ia]
+                        let b = xr_all[xr_off + ib]
+                        xr_all[xr_off + ia] = a * ALIAS_CS[i] - b * ALIAS_CA[i]
+                        xr_all[xr_off + ib] = b * ALIAS_CS[i] + a * ALIAS_CA[i]
+                    }
+                }
+            }
+            for sb in 0u64..32 {
+                let longpart = bt != 2 || (mix && sb < 2)
+                if longpart {
+                    let bin = xr_off + 18 * sb
+                    for i in 0u64..36 {
+                        let s: f64 = 0.0
+                        let row = i * 18
+                        for k in 0u64..18 {
+                            s += xr_all[bin + k] * IMDCT36[row + k]
+                        }
+                        let w: f64 = if bt == 0 || mix {
+                            WIN0[i]
+                        } else if bt == 1 { WIN1[i] } else { WIN3[i] }
+                        ybuf[i] = s * w
+                    }
+                } else {
+                    let bin = xr_off + 18 * sb
+                    for w in 0u64..3 {
+                        for i in 0u64..12 {
+                            let s: f64 = 0.0
+                            let row = i * 6
+                            for k in 0u64..6 {
+                                s += xr_all[bin + 3 * k + w] * IMDCT12[row + k]
+                            }
+                            ys[w * 12 + i] = s * WIN2[i]
+                        }
+                    }
+                    for i in 0u64..36 { ybuf[i] = 0.0 }
+                    for i in 6u64..12 { ybuf[i] = ys[i - 6] }
+                    for i in 12u64..18 { ybuf[i] = ys[i - 6] + ys[12 + i - 12] }
+                    for i in 18u64..24 { ybuf[i] = ys[12 + i - 12] + ys[24 + i - 18] }
+                    for i in 24u64..30 { ybuf[i] = ys[24 + i - 18] }
+                }
+                for t in 0u64..18 {
+                    let oidx = ovl_off + sb * 18 + t
+                    let val = ybuf[t] + state.ovl[oidx]
+                    state.ovl[oidx] = ybuf[t + 18]
+                    if (sb & 1) != 0 && (t & 1) != 0 { val = -val }
+                    sub_all[sub_off + t * 32 + sb] = val
+                }
+            }
+        }
+
+        // ---------- polyphase synthesis + interleaved output ----------
+        for t in 0u64..18 {
+            let lo = t * 32
+            state.syn.synth(0, sub_all[lo..lo + 32], mut out0)
+            if nch == 2 {
+                let ro = 576 + t * 32
+                state.syn.synth(1, sub_all[ro..ro + 32], mut out1)
+                for j in 0u64..32 {
+                    out.push(out0[j])
+                    out.push(out1[j])
+                }
+            } else {
+                for j in 0u64..32 { out.push(out0[j]) }
+            }
+        }
+    }
+}
+
+/// Reads `n` bits from the virtual main-data stream, advancing `vpos`.
+priv fn read_bits_at_v(md: MainData, mut vpos: u64, n: u64) -> u64 {
+    let v = md_read(md, vpos, n)
+    vpos += n
+    v
+}

@@ -1,0 +1,119 @@
+namespace file_converter.vorbis
+
+priv fn vb_err(message: str) -> file_converter.ConvertError {
+    file_converter.convert_error("Ogg Vorbis: ${message}")
+}
+
+/// Vorbis bitpacking cursor. Bits are read least-significant first within
+/// each byte; reading past the packet marks end-of-packet and yields zero.
+@derive(Copy)
+priv struct VbBits {
+    pos: u64 = 0
+    total_bits: u64 = 0
+    eop: bool = false
+}
+
+priv fn vb_bits_new(data: [u8]) -> VbBits {
+    VbBits { pos: 0, total_bits: data.len() * 8u64, eop: false }
+}
+
+/// Reads `width` bits (0..=64) as an unsigned integer in stream bit order.
+priv fn vb_read_bits(data: [u8], mut b: VbBits, width: u64) -> u64 {
+    if width == 0u64 { return 0u64 }
+    if b.eop { return 0u64 }
+    if b.pos > b.total_bits || width > b.total_bits - b.pos {
+        b.eop = true
+        b.pos = b.total_bits
+        return 0u64
+    }
+    let result: u64 = 0u64
+    let got: u64 = 0u64
+    let at: u64 = b.pos
+    while got < width {
+        let byte_idx: u64 = at >> 3u64
+        let bit_off: u64 = at & 7u64
+        let avail: u64 = 8u64 - bit_off
+        let need: u64 = width - got
+        let take: u64 = if avail < need { avail } else { need }
+        let mask: u64 = (1u64 << take) - 1u64
+        let chunk: u64 = (data[byte_idx].to_u64() >> bit_off) & mask
+        result = result | (chunk << got)
+        got += take
+        at += take
+    }
+    b.pos += width
+    result
+}
+
+priv fn vb_read_bit(data: [u8], mut b: VbBits) -> u64 {
+    if b.eop { return 0u64 }
+    if b.pos >= b.total_bits {
+        b.eop = true
+        return 0u64
+    }
+    let bit: u64 = (data[b.pos >> 3u64].to_u64() >> (b.pos & 7u64)) & 1u64
+    b.pos += 1u64
+    bit
+}
+
+/// Position of the highest set bit, one-based; zero for zero.
+priv fn vb_ilog(x: u64) -> u64 {
+    if x == 0u64 { return 0u64 }
+    64u64 - std.u64.leading_zeros(x)
+}
+
+/// Unpacks a Vorbis codebook float32 (sign, 10-bit exponent, 21-bit mantissa).
+priv fn vb_float32_unpack(x: u32) -> f64 {
+    let mantissa: u32 = x & 0x1f_ffffu32
+    let sign: u32 = x & 0x8000_0000u32
+    let exponent: u32 = (x & 0x7fe0_0000u32) >> 21u32
+    let m: f64 = if sign != 0u32 {
+        0.0f64 - mantissa.to_f64()
+    } else {
+        mantissa.to_f64()
+    }
+    m * std.f64.pow(2.0f64, exponent.to_f64() - 788.0f64)
+}
+
+priv fn vb_pow_le(base: u64, exp: u64, limit: u64) -> bool {
+    if base <= 1u64 { return true }
+    let acc: u64 = 1u64
+    let i: u64 = 0u64
+    while i < exp {
+        if acc > limit / base { return false }
+        acc *= base
+        if acc > limit { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Largest integer v with v^dimensions <= entries.
+priv fn vb_lookup1_values(entries: u64, dimensions: u64) -> u64 {
+    if dimensions <= 1u64 { return entries }
+    if entries == 0u64 { return 0u64 }
+    let lo: u64 = 1u64
+    let hi: u64 = entries
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo + 1u64) / 2u64
+        if vb_pow_le(mid, dimensions, entries) {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    lo
+}
+
+/// Checked header read: an end-of-packet is fatal during header decode.
+priv fn vb_hbits(data: [u8], mut b: VbBits, width: u64) -> u64 fails { file_converter.ConvertError } {
+    let v = vb_read_bits(data, mut b, width)
+    if b.eop { fail vb_err("truncated Vorbis header") }
+    v
+}
+
+priv fn vb_hbit(data: [u8], mut b: VbBits) -> u64 fails { file_converter.ConvertError } {
+    let v = vb_read_bit(data, mut b)
+    if b.eop { fail vb_err("truncated Vorbis header") }
+    v
+}

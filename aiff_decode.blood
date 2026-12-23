@@ -1,0 +1,196 @@
+namespace file_converter.audio
+
+priv const AIFF_MAX_CHANNELS: u32 = 26u32
+
+@derive(Copy)
+priv struct AiffFormat {
+    kind: u8
+    channels: u32
+    rate: u32
+    bits: u32
+}
+
+/// Decodes the 80-bit IEEE extended sample rate, truncating to u32 and saturating at u32.MAX.
+priv fn aiff_extended_rate(data: [u8], off: u64) -> u32 fails { file_converter.ConvertError } {
+    let exp_word: u32 = std.bytes.load_u16_be(data, off).to_u32()
+    let mant: u64 = std.bytes.load_u64_be(data, off + 2u64)
+    if (exp_word & 0x8000u32) != 0u32 {
+        fail audio_err("malformed stream: aiff: invalid sample rate")
+    }
+    let exp: u32 = exp_word & 0x7fffu32
+    if exp == 0u32 || exp == 0x7fffu32 || mant == 0u64 {
+        fail audio_err("malformed stream: aiff: invalid sample rate")
+    }
+    if exp <= 16383u32 {
+        fail audio_err("malformed stream: aiff: invalid sample rate")
+    }
+    let e: u32 = exp - 16383u32
+    if e >= 32u32 {
+        return 0xffff_ffffu32
+    }
+    let shift: u64 = (63u32 - e).to_u64()
+    let int_part: u64 = mant >> shift
+    if int_part == 0u64 {
+        fail audio_err("malformed stream: aiff: invalid sample rate")
+    }
+    if int_part > 0xffff_ffffu64 { return 0xffff_ffffu32 }
+    int_part.to_u32()
+}
+
+priv fn parse_aiff_comm(
+    data: [u8],
+    off: u64,
+    size: u64,
+    aifc: bool,
+) -> AiffFormat fails { file_converter.ConvertError } {
+    let need: u64 = if aifc { 22u64 } else { 18u64 }
+    if size < need {
+        fail audio_err("malformed stream: aiff: malformed COMM chunk")
+    }
+    let channels: u32 = std.bytes.load_u16_be(data, off).to_u32()
+    let bits: u32 = std.bytes.load_u16_be(data, off + 6u64).to_u32()
+    let rate: u32 = aiff_extended_rate(data, off + 8u64)?
+    if channels == 0u32 || channels > AIFF_MAX_CHANNELS {
+        fail audio_err("malformed stream: riff: invalid channel count")
+    }
+    let kind: u8 = 0u8
+    if aifc {
+        if tag_is(data, off + 18u64, b"NONE") || tag_is(data, off + 18u64, b"none")
+            || tag_is(data, off + 18u64, b"twos") {
+            kind = 0u8
+        } else if tag_is(data, off + 18u64, b"sowt") {
+            if bits != 16u32 {
+                fail audio_err("malformed stream: aiff: bits per sample for sowt must be 16 bits")
+            }
+            kind = 1u8
+        } else if tag_is(data, off + 18u64, b"fl32") || tag_is(data, off + 18u64, b"fl64") {
+            if bits != 32u32 && bits != 64u32 {
+                fail audio_err("malformed stream: aifc: bits per sample for fmt_ieee must be 32 or 64 bits")
+            }
+            kind = 2u8
+        } else if tag_is(data, off + 18u64, b"alaw") || tag_is(data, off + 18u64, b"ALAW") {
+            kind = 3u8
+        } else if tag_is(data, off + 18u64, b"ulaw") || tag_is(data, off + 18u64, b"ULAW") {
+            kind = 4u8
+        } else {
+            fail audio_err("unsupported feature: aifc: Compression type not implemented")
+        }
+    }
+    if kind == 0u8 {
+        if bits != 8u32 && bits != 16u32 && bits != 24u32 && bits != 32u32 {
+            fail audio_err("malformed stream: aiff: bits per sample for pcm must be 8, 16, 24 or 32 bits")
+        }
+    }
+    AiffFormat { kind, channels, rate, bits }
+}
+
+/// Decodes an AIFF or AIFF-C container with signed PCM, sowt, IEEE float, A-law or mu-law data.
+pub fn aiff_decode(data: [u8]) -> file_converter.Audio fails { file_converter.ConvertError } {
+    if !tag_is(data, 0u64, b"FORM") {
+        fail audio_err("unsupported feature: core (probe): no suitable format reader found")
+    }
+    if data.len() < 12u64 {
+        fail audio_err("end of stream")
+    }
+    let aifc = false
+    if tag_is(data, 8u64, b"AIFF") {
+        aifc = false
+    } else if tag_is(data, 8u64, b"AIFC") {
+        aifc = true
+    } else {
+        fail audio_err("unsupported feature: core (probe): no suitable format reader found")
+    }
+    let form_size: u64 = std.bytes.load_u32_be(data, 4u64).to_u64()
+    let parent_end: u64 = 8u64 + form_size
+    let pos: u64 = 12u64
+    let have_comm = false
+    let have_ssnd = false
+    let ssnd_payload: u64 = 0u64
+    let ssnd_size: u64 = 0u64
+    let fmt = AiffFormat { kind: 0u8, channels: 0u32, rate: 0u32, bits: 0u32 }
+    let scanning = true
+    while scanning {
+        if pos + 8u64 > parent_end { break }
+        if pos + 8u64 > data.len() { fail audio_err("end of stream") }
+        let size: u64 = std.bytes.load_u32_be(data, pos + 4u64).to_u64()
+        let body: u64 = pos + 8u64
+        let chunk_end: u64 = body + size
+        if chunk_end > parent_end {
+            fail audio_err("malformed stream: riff: chunk length exceeds parent (list) chunk length")
+        }
+        if tag_is(data, pos, b"COMM") && !have_comm {
+            if chunk_end > data.len() { fail audio_err("end of stream") }
+            fmt = parse_aiff_comm(data, body, size, aifc)?
+            have_comm = true
+        } else if tag_is(data, pos, b"SSND") && !have_ssnd {
+            ssnd_payload = body
+            ssnd_size = size
+            have_ssnd = true
+            break
+        }
+        pos = chunk_end + (size & 1u64)
+    }
+    if !have_ssnd {
+        if have_comm {
+            fail audio_err("unsupported feature: aiff: missing sound chunk")
+        }
+        fail audio_err("unsupported feature: core (probe): no suitable format reader found")
+    }
+    if !have_comm {
+        fail audio_err("malformed stream: aiff: missing COMM chunk")
+    }
+    if ssnd_payload > data.len() || data.len() - ssnd_payload < 8u64 {
+        fail audio_err("end of stream")
+    }
+    let offset: u32 = std.bytes.load_u32_be(data, ssnd_payload)
+    let block_size: u32 = std.bytes.load_u32_be(data, ssnd_payload + 4u64)
+    if offset != 0u32 || block_size != 0u32 {
+        fail audio_err("unsupported feature: riff: No support for AIFF block-aligned data")
+    }
+    let audio_start: u64 = ssnd_payload + 8u64
+    let available: u64 = if audio_start >= data.len() { 0u64 } else { data.len() - audio_start }
+    // The reference stream length starts at the audio bytes but uses the whole SSND chunk size.
+    let audio_len: u64 = if ssnd_size < available { ssnd_size } else { available }
+    let bps: u64 = if fmt.kind == 3u8 || fmt.kind == 4u8 {
+        1u64
+    } else {
+        (fmt.bits / 8u32).to_u64()
+    }
+    let frame_bytes: u64 = fmt.channels.to_u64() * bps
+    let frames: u64 = audio_len / frame_bytes
+    let total: u64 = frames * fmt.channels.to_u64()
+    if total > file_converter.MAX_AUDIO_SAMPLES {
+        fail audio_err("decoded audio exceeds the sample limit")
+    }
+    let samples: Vec<f32> = Vec.with_capacity<f32>(total)
+    let at: u64 = 0u64
+    while at < total {
+        let p: u64 = audio_start + at * bps
+        let v: f32 = if fmt.kind == 0u8 {
+            if fmt.bits == 8u32 {
+                scale_signed_bits(data[p].to_i8().to_i32(), 8u8)
+            } else if fmt.bits == 16u32 {
+                scale_signed_bits(std.bytes.load_i16_be(data, p).to_i32(), 16u8)
+            } else if fmt.bits == 24u32 {
+                scale_signed_bits(std.bytes.load_i24_be(data, p), 24u8)
+            } else {
+                scale_signed_bits(std.bytes.load_i32_be(data, p), 32u8)
+            }
+        } else if fmt.kind == 1u8 {
+            scale_signed_bits(std.bytes.load_i16_le(data, p).to_i32(), 16u8)
+        } else if fmt.kind == 2u8 {
+            if fmt.bits == 32u32 {
+                std.f32.from_bits(std.bytes.load_u32_be(data, p))
+            } else {
+                std.f64.from_bits(std.bytes.load_u64_be(data, p)).to_f32()
+            }
+        } else if fmt.kind == 3u8 {
+            scale_signed_bits(alaw_to_i16(data[p]).to_i32(), 16u8)
+        } else {
+            scale_signed_bits(ulaw_to_i16(data[p]).to_i32(), 16u8)
+        }
+        samples.push(v)
+        at += 1u64
+    }
+    file_converter.Audio { samples, rate: fmt.rate, channels: fmt.channels }
+}

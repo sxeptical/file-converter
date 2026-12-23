@@ -1,0 +1,401 @@
+namespace file_converter.vorbis
+
+priv const VB_MAX_CODEBOOK_ENTRIES: u64 = 1_048_576u64
+priv const VB_MAX_TOTAL_ENTRIES: u64 = 2_097_152u64
+priv const VB_MAX_MULTIPLICANDS: u64 = 4_194_304u64
+priv const VB_MAX_TOTAL_MULTIPLICANDS: u64 = 8_388_608u64
+priv const VB_DATA_BEGIN: u64 = 0x56_43_42u64
+
+/// Setup-header allocation budget shared across all codebooks.
+@derive(Copy)
+priv struct VbCbTotals {
+    entries: u64 = 0
+    multiplicands: u64 = 0
+}
+
+/// One Vorbis codebook: canonical Huffman decode tree plus optional VQ lookup.
+priv struct VbCodebook {
+    dimensions: u64
+    entries: u64
+    lookup_type: u8
+    min_value: f64
+    delta_value: f64
+    sequence_p: bool
+    lookup_values: u64
+    multiplicands: Vec<u32>
+    single: bool
+    single_entry: i32
+    child0: Vec<i32>
+    child1: Vec<i32>
+    leaf: Vec<i32>
+    hole: Vec<u8>
+}
+
+priv struct VbHuffTree {
+    single: bool
+    single_entry: i32
+    child0: Vec<i32>
+    child1: Vec<i32>
+    leaf: Vec<i32>
+    hole: Vec<u8>
+}
+
+priv fn vb_new_node(mut c0: Vec<i32>, mut c1: Vec<i32>, mut leaf: Vec<i32>, mut hole: Vec<u8>, depth: u64) -> i32 {
+    c0.push(-1i32)
+    c1.push(-1i32)
+    leaf.push(-1i32)
+    hole.push(depth.to_u8())
+    (c0.len() - 1u64).to_i32()
+}
+
+/// Assigns canonical prefix codes in entry order and builds the decode trie.
+priv fn vb_build_tree(lengths: [u8], entries: u64) -> VbHuffTree fails { file_converter.ConvertError } {
+    let used: u64 = 0
+    let only_entry: u64 = 0
+    for e in 0..entries {
+        if lengths[e] != 0u8 {
+            used += 1u64
+            only_entry = e
+        }
+    }
+    if used == 0u64 { fail vb_err("codebook has no used entries") }
+    if used == 1u64 {
+        if lengths[only_entry] != 1u8 {
+            fail vb_err("single-entry codebook codeword length must be 1")
+        }
+        let empty_i: Vec<i32> = []
+        let empty_u: Vec<u8> = []
+        return VbHuffTree {
+            single: true,
+            single_entry: only_entry.to_i32(),
+            child0: empty_i.clone(),
+            child1: empty_i.clone(),
+            leaf: empty_i.clone(),
+            hole: empty_u,
+        }
+    }
+    let c0: Vec<i32> = []
+    let c1: Vec<i32> = []
+    let leaf: Vec<i32> = []
+    let hole: Vec<u8> = []
+    // Root is an unassigned hole at depth zero.
+    c0.push(-1i32)
+    c1.push(-1i32)
+    leaf.push(-1i32)
+    hole.push(0u8)
+    for e in 0..entries {
+        let l_u = lengths[e].to_u64()
+        if l_u == 0u64 { continue }
+        if l_u > 32u64 { fail vb_err("codebook codeword length exceeds 32") }
+        let mut_node = 0i32
+        let depth: u64 = 0u64
+        let path: Vec<i32> = []
+        path.push(0i32)
+        while depth < l_u {
+            let cur: u64 = mut_node.to_u64()
+            let n0: i32 = c0[cur]
+            let can0 = true
+            if n0 >= 0i32 {
+                if hole[n0.to_u64()] > l_u.to_u8() { can0 = false }
+            }
+            if can0 {
+                if n0 < 0i32 {
+                    let new_idx = vb_new_node(mut c0, mut c1, mut leaf, mut hole, depth + 1u64)
+                    c0[cur] = new_idx
+                    mut_node = new_idx
+                } else {
+                    mut_node = n0
+                }
+            } else {
+                let n1: i32 = c1[cur]
+                let can1 = true
+                if n1 >= 0i32 {
+                    if hole[n1.to_u64()] > l_u.to_u8() { can1 = false }
+                }
+                if !can1 { fail vb_err("overspecified codebook Huffman tree") }
+                if n1 < 0i32 {
+                    let new_idx = vb_new_node(mut c0, mut c1, mut leaf, mut hole, depth + 1u64)
+                    c1[cur] = new_idx
+                    mut_node = new_idx
+                } else {
+                    mut_node = n1
+                }
+            }
+            depth += 1u64
+            path.push(mut_node)
+        }
+        let node_idx: u64 = mut_node.to_u64()
+        if leaf[node_idx] >= 0i32 || hole[node_idx] != l_u.to_u8() {
+            fail vb_err("overspecified codebook Huffman tree")
+        }
+        leaf[node_idx] = e.to_i32()
+        hole[node_idx] = 255u8
+        // Refresh the shallowest free hole on each ancestor.
+        let pn = path.len()
+        let k: u64 = pn - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            let p_idx: u64 = path[k].to_u64()
+            let child_depth: u8 = (k + 1u64).to_u8()
+            let h0: u8 = if c0[p_idx] >= 0i32 { hole[c0[p_idx].to_u64()] } else { child_depth }
+            let h1: u8 = if c1[p_idx] >= 0i32 { hole[c1[p_idx].to_u64()] } else { child_depth }
+            hole[p_idx] = if h0 < h1 { h0 } else { h1 }
+        }
+    }
+    if hole[0] != 255u8 {
+        fail vb_err("underspecified codebook Huffman tree")
+    }
+    VbHuffTree {
+        single: false,
+        single_entry: -1i32,
+        child0: c0,
+        child1: c1,
+        leaf: leaf,
+        hole: hole,
+    }
+}
+
+priv fn vb_parse_codebook(data: [u8], mut b: VbBits, mut totals: VbCbTotals) -> VbCodebook fails { file_converter.ConvertError } {
+    let sync: u64 = vb_hbits(data, mut b, 24u64)?
+    if sync != VB_DATA_BEGIN { fail vb_err("bad codebook sync pattern") }
+    let dimensions: u64 = vb_hbits(data, mut b, 16u64)?
+    let entries: u64 = vb_hbits(data, mut b, 24u64)?
+    if dimensions == 0u64 { fail vb_err("codebook dimensions is zero") }
+    if entries == 0u64 { fail vb_err("codebook has no entries") }
+    if entries > VB_MAX_CODEBOOK_ENTRIES { fail vb_err("codebook entry count exceeds implementation limit") }
+    if totals.entries > VB_MAX_TOTAL_ENTRIES - entries {
+        fail vb_err("total codebook entry count exceeds implementation limit")
+    }
+    totals.entries += entries
+    let ordered: u64 = vb_hbit(data, mut b)?
+    let lengths: Vec<u8> = Vec.with_capacity<u8>(entries)
+    if ordered != 0u64 {
+        let current_entry: u64 = 0u64
+        let current_length: u64 = vb_hbits(data, mut b, 5u64)? + 1u64
+        while current_entry < entries {
+            if current_length > 32u64 { fail vb_err("ordered codebook length exceeds 32") }
+            let remaining: u64 = entries - current_entry
+            let width: u64 = vb_ilog(remaining)
+            let number: u64 = vb_hbits(data, mut b, width)?
+            if number > remaining { fail vb_err("ordered codebook entry count overruns entries") }
+            let j: u64 = 0u64
+            while j < number {
+                lengths.push(current_length.to_u8())
+                j += 1u64
+            }
+            current_entry += number
+            current_length += 1u64
+        }
+    } else {
+        let sparse: u64 = vb_hbit(data, mut b)?
+        for _e in 0..entries {
+            if sparse != 0u64 {
+                let flag: u64 = vb_hbit(data, mut b)?
+                if flag != 0u64 {
+                    lengths.push((vb_hbits(data, mut b, 5u64)? + 1u64).to_u8())
+                } else {
+                    lengths.push(0u8)
+                }
+            } else {
+                lengths.push((vb_hbits(data, mut b, 5u64)? + 1u64).to_u8())
+            }
+        }
+    }
+    let lookup_type: u8 = vb_hbits(data, mut b, 4u64)?.to_u8()
+    if lookup_type > 2u8 { fail vb_err("reserved codebook lookup type") }
+    let min_value: f64 = 0.0f64
+    let delta_value: f64 = 0.0f64
+    let sequence_p: bool = false
+    let lookup_values: u64 = 0u64
+    let multiplicands: Vec<u32> = []
+    if lookup_type != 0u8 {
+        let min_bits: u32 = vb_hbits(data, mut b, 32u64)?.to_u32()
+        let delta_bits: u32 = vb_hbits(data, mut b, 32u64)?.to_u32()
+        min_value = vb_float32_unpack(min_bits)
+        delta_value = vb_float32_unpack(delta_bits)
+        let value_bits: u64 = vb_hbits(data, mut b, 4u64)? + 1u64
+        let seq: u64 = vb_hbit(data, mut b)?
+        sequence_p = seq != 0u64
+        let lv: u64 = if lookup_type == 1u8 {
+            vb_lookup1_values(entries, dimensions)
+        } else {
+            if entries > std.u64.MAX / dimensions { fail vb_err("codebook lookup table overflow") }
+            entries * dimensions
+        }
+        if lv == 0u64 { fail vb_err("codebook lookup table is empty") }
+        if lv > VB_MAX_MULTIPLICANDS { fail vb_err("codebook lookup table exceeds implementation limit") }
+        if totals.multiplicands > VB_MAX_TOTAL_MULTIPLICANDS - lv {
+            fail vb_err("total codebook lookup table exceeds implementation limit")
+        }
+        totals.multiplicands += lv
+        let need_bits: u64 = if lv > std.u64.MAX / value_bits { std.u64.MAX } else { lv * value_bits }
+        if b.pos > b.total_bits || need_bits > b.total_bits - b.pos {
+            fail vb_err("truncated codebook lookup table")
+        }
+        let mult: Vec<u32> = Vec.with_capacity<u32>(lv)
+        let j: u64 = 0u64
+        while j < lv {
+            mult.push(vb_hbits(data, mut b, value_bits)?.to_u32())
+            j += 1u64
+        }
+        let tree = vb_build_tree(lengths.view_of(), entries)?
+        return VbCodebook {
+            dimensions,
+            entries,
+            lookup_type,
+            min_value,
+            delta_value,
+            sequence_p,
+            lookup_values: lv,
+            multiplicands: mult,
+            single: tree.single,
+            single_entry: tree.single_entry,
+            child0: tree.child0,
+            child1: tree.child1,
+            leaf: tree.leaf,
+            hole: tree.hole,
+        }
+    }
+    let tree = vb_build_tree(lengths.view_of(), entries)?
+    VbCodebook {
+        dimensions,
+        entries,
+        lookup_type,
+        min_value,
+        delta_value,
+        sequence_p,
+        lookup_values,
+        multiplicands,
+        single: tree.single,
+        single_entry: tree.single_entry,
+        child0: tree.child0,
+        child1: tree.child1,
+        leaf: tree.leaf,
+        hole: tree.hole,
+    }
+}
+
+/// Reads one scalar codeword entry, or -1 on end-of-packet/malformed input.
+priv fn vb_decode_entry(data: [u8], mut b: VbBits, cb: VbCodebook) -> i64 {
+    if b.eop { return -1i64 }
+    if cb.single {
+        let _bit = vb_read_bit(data, mut b)
+        if b.eop { return -1i64 }
+        return cb.single_entry.to_i64()
+    }
+    let node: i32 = 0i32
+    let steps: u64 = 0u64
+    while steps < 32u64 {
+        let bit: u64 = vb_read_bit(data, mut b)
+        if b.eop { return -1i64 }
+        let next: i32 = if bit == 0u64 {
+            cb.child0[node.to_u64()]
+        } else {
+            cb.child1[node.to_u64()]
+        }
+        if next < 0i32 { return -1i64 }
+        let e: i32 = cb.leaf[next.to_u64()]
+        if e >= 0i32 { return e.to_i64() }
+        node = next
+        steps += 1u64
+    }
+    -1i64
+}
+
+/// Expands one VQ codeword entry into its dimension-scalar lookup vector.
+priv fn vb_unpack_entry(cb: VbCodebook, entry: u64, mut out: Vec<f64>) {
+    out.clear()
+    let dim: u64 = cb.dimensions
+    if cb.lookup_type == 0u8 {
+        let j: u64 = 0u64
+        while j < dim {
+            out.push(0.0f64)
+            j += 1u64
+        }
+        return
+    }
+    if cb.lookup_type == 1u8 {
+        let lv: u64 = cb.lookup_values
+        if lv == 0u64 {
+            let j: u64 = 0u64
+            while j < dim {
+                out.push(0.0f64)
+                j += 1u64
+            }
+            return
+        }
+        let divisor: u64 = 1u64
+        let last: f64 = 0.0f64
+        let j: u64 = 0u64
+        while j < dim {
+            let mo: u64 = (entry / divisor) % lv
+            let v: f64 = cb.multiplicands[mo].to_f64() * cb.delta_value + cb.min_value + last
+            if cb.sequence_p { last = v }
+            out.push(v)
+            if divisor > std.u64.MAX / lv {
+                divisor = std.u64.MAX
+            } else {
+                divisor *= lv
+            }
+            j += 1u64
+        }
+        return
+    }
+    let base: u64 = entry * dim
+    let last: f64 = 0.0f64
+    let j: u64 = 0u64
+    while j < dim {
+        let v: f64 = cb.multiplicands[base + j].to_f64() * cb.delta_value + cb.min_value + last
+        if cb.sequence_p { last = v }
+        out.push(v)
+        j += 1u64
+    }
+}
+
+/// Reads one VQ codeword and adds its dense vector at `at` in `dest`.
+priv fn vb_add_vq_dense(
+    data: [u8],
+    mut b: VbBits,
+    cb: VbCodebook,
+    mut dest: Vec<f64>,
+    at: u64,
+    mut scratch: Vec<f64>,
+) -> bool {
+    let e: i64 = vb_decode_entry(data, mut b, cb)
+    if e < 0i64 { return false }
+    vb_unpack_entry(cb, e.to_u64(), mut scratch)
+    let dim: u64 = cb.dimensions
+    if at > dest.len() || dim > dest.len() - at { return false }
+    let j: u64 = 0u64
+    while j < dim {
+        let idx: u64 = at + j
+        dest[idx] = dest[idx] + scratch[j]
+        j += 1u64
+    }
+    true
+}
+
+/// Reads one VQ codeword and adds its vector with element stride `stride`.
+priv fn vb_add_vq_strided(
+    data: [u8],
+    mut b: VbBits,
+    cb: VbCodebook,
+    mut dest: Vec<f64>,
+    base: u64,
+    stride: u64,
+    mut scratch: Vec<f64>,
+) -> bool {
+    let e: i64 = vb_decode_entry(data, mut b, cb)
+    if e < 0i64 { return false }
+    vb_unpack_entry(cb, e.to_u64(), mut scratch)
+    let dim: u64 = cb.dimensions
+    if base >= dest.len() || stride == 0u64 { return false }
+    if dim - 1u64 > (dest.len() - 1u64 - base) / stride { return false }
+    let j: u64 = 0u64
+    while j < dim {
+        let idx: u64 = base + j * stride
+        dest[idx] = dest[idx] + scratch[j]
+        j += 1u64
+    }
+    true
+}

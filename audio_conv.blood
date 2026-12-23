@@ -1,0 +1,68 @@
+namespace file_converter.audio
+
+/// An MPEG audio frame header starts with eleven set bits and a non-zero layer
+/// field (ISO/IEC 11172-3, 2.4.1.3).
+priv fn is_mpeg_frame(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 && (data[1] & 0x06) != 0
+}
+
+/// Chooses a decoder from the stream's magic bytes, falling back to `from`.
+priv fn decode_audio_bytes(
+    data: [u8],
+    from: file_converter.Format,
+) -> file_converter.Audio fails { file_converter.ConvertError } {
+    let body = data[after_id3(data)..]
+    if tag_is(body, 0, b"RIFF") { return wav_decode(body)? }
+    if tag_is(body, 0, b"FORM") { return aiff_decode(body)? }
+    if tag_is(body, 0, b"fLaC") { return flac_input_decode(body)? }
+    if tag_is(body, 0, b"OggS") { return file_converter.vorbis.decode_ogg(body)? }
+    if is_mpeg_frame(body) { return file_converter.mp3.decode_mp3(body)? }
+    match from {
+        .Wav => wav_decode(body)?,
+        .Aiff => aiff_decode(body)?,
+        .Flac => flac_input_decode(body)?,
+        .Mp3 => file_converter.mp3.decode_mp3(body)?,
+        .Ogg => file_converter.vorbis.decode_ogg(body)?,
+        _ => fail file_converter.convert_error("No audio decoder for: ${from.label()}"),
+    }
+}
+
+/// Converts an audio file to WAV. Only WAV output is supported.
+///
+/// Decodes WAV, AIFF/AIFF-C, FLAC, MP3 and Ogg by content (with `from` as the
+/// fallback), then streams a 16-bit PCM WAV matching the original app.
+pub fn convert_audio(
+    input: str,
+    output: str,
+    from: file_converter.Format,
+    to: file_converter.Format,
+    verbose: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    if to != .Wav {
+        fail file_converter.convert_error(
+            "Audio encoding to ${to.label()} is not supported in pure Rust. Only WAV output is currently supported. Use ffmpeg for other audio encoding.",
+        )
+    }
+    file_converter.note(verbose, "Decoding audio: ${input}")
+    let raw = file_converter.read_input(input)?
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move raw)
+    let audio = try {
+        decode_audio_bytes(bytes.view_of(), from)?
+    } catch {
+        file_converter.ConvertError { message } => fail file_converter.convert_error(
+            "Failed to probe audio format: ${input}: ${message}",
+        )
+    }
+    file_converter.note(verbose, "Sample rate: ${audio.rate} Hz")
+    file_converter.note(verbose, "Channels: ${audio.channels}")
+    if audio.samples.is_empty() {
+        fail file_converter.convert_error("No audio samples decoded from: ${input}")
+    }
+    file_converter.note(
+        verbose,
+        "Decoded ${audio.samples.len()} samples, ${audio.rate} Hz, ${audio.channels} channels",
+    )
+    wav_write_file(output, audio)?
+    file_converter.note(verbose, "WAV file written: ${output}")
+    file_converter.note(verbose, "Successfully wrote: ${output}")
+}

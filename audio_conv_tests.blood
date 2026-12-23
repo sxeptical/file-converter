@@ -1,0 +1,63 @@
+namespace file_converter.audio
+
+/// A mono 16-bit 8 kHz WAV file holding the samples 0 and 16384.
+const TINY_WAV: [u8; 48] = b"RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00\x00\x00\x00\x40"
+
+/// A mono 16-bit 8 kHz AIFF file holding the same two samples.
+const TINY_AIFF: [u8; 58] = b"FORM\x00\x00\x00\x32AIFFCOMM\x00\x00\x00\x12\x00\x01\x00\x00\x00\x02\x00\x10\x40\x0b\xfa\x00\x00\x00\x00\x00\x00\x00SSND\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00"
+
+/// Encodes decoded audio as a complete 16-bit PCM WAV byte vector.
+pub fn wav_encode(audio: file_converter.Audio) -> Vec<u8> fails { file_converter.ConvertError } {
+    let header = build_wav_header(audio.rate, audio.channels, audio.samples.len())?
+    let total: u64 = header.len() + audio.samples.len() * 2u64
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(header.view_of())
+    let i: u64 = 0u64
+    while i < audio.samples.len() {
+        out.push_u16_le(sample_to_i16(audio.samples[i]).to_u16())
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn refuses(data: [u8]) -> bool {
+    try {
+        let _ = decode_audio_bytes(data, .Wav)?
+        false
+    } catch {
+        file_converter.ConvertError { .. } => true
+    }
+}
+
+test "decodes WAV and writes the same bytes back" {
+    let audio = decode_audio_bytes(TINY_WAV, .Wav)?
+    assert audio.rate == 8000 && audio.channels == 1 && audio.samples.len() == 2
+    assert audio.samples[1] == 0.5
+    let out = wav_encode(audio)?
+    assert out.len() == 48
+    // Scaling by 32767 and truncating turns 16384 into 16383, as the original does.
+    assert out[46] == 0xFF && out[47] == 0x3F
+}
+
+test "decodes AIFF" {
+    let audio = decode_audio_bytes(TINY_AIFF, .Aiff)?
+    assert audio.rate == 8000 && audio.channels == 1 && audio.samples.len() == 2
+    assert audio.samples[1] == 0.5
+}
+
+test "skips a leading ID3v2 tag" {
+    let data: Vec<u8> = []
+    for b in b"ID3\x04\x00\x00\x00\x00\x00\x02\x00\x00" { data.push(b) }
+    for b in TINY_WAV { data.push(b) }
+    let audio = decode_audio_bytes(data.view_of(), .Wav)?
+    assert audio.samples.len() == 2
+}
+
+test "malformed and truncated audio is an error" {
+    assert refuses(TINY_WAV[0..20])
+    assert refuses(TINY_AIFF[0..30])
+    assert refuses(b"RIFF\xff\xff\xff\xffWAVE")
+    assert refuses(b"fLaC\x00\x00")
+    assert refuses(b"ID3\x04\x00\x00\x7f\x7f\x7f\x7f")
+    assert refuses(b"")
+}

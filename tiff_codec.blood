@@ -1,0 +1,183 @@
+namespace file_converter.tiff
+
+/// TIFF LZW variant: MSB-first codes, clear 256, EOI 257, first free code 258, and the
+/// "early change" code-width switch one code before the table fills.
+pub fn lzw_decode(input: [u8], expected: u64) -> Vec<u8> fails { file_converter.ConvertError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(expected)
+    if expected == 0u64 { return out }
+    let prefix_buf = std.buf.filled<u16>(4096u64, 0u16)
+    let suffix_buf = std.buf.filled<u8>(4096u64, 0u8)
+    let rev_buf = std.buf.filled<u8>(4096u64, 0u8)
+    let prefix = prefix_buf.slice_mut(0u64, 4096u64)
+    let suffix = suffix_buf.slice_mut(0u64, 4096u64)
+    let rev = rev_buf.slice_mut(0u64, 4096u64)
+    for i in 0..256u64 { suffix[i] = i.to_u8() }
+    let total_bits = input.len() * 8u64
+    let bits: u64 = 9u64
+    let next: u64 = 258u64
+    let bitpos: u64 = 0u64
+    let prev: i64 = -1i64
+    while out.len() < expected {
+        if bitpos > total_bits { fail file_converter.convert_error("truncated TIFF LZW data") }
+        if bits > total_bits - bitpos { fail file_converter.convert_error("truncated TIFF LZW data") }
+        let code: u64 = 0u64
+        let left: u64 = bits
+        while left > 0u64 {
+            let byte = input[bitpos >> 3u64].to_u64()
+            let avail = 8u64 - (bitpos & 7u64)
+            let take = std.num.min<u64>(left, avail)
+            let shift = avail - take
+            let mask = (1u64 << take) - 1u64
+            code = (code << take) | ((byte >> shift) & mask)
+            bitpos += take
+            left -= take
+        }
+        if code == 256u64 {
+            bits = 9u64
+            next = 258u64
+            prev = -1i64
+            continue
+        }
+        if code == 257u64 {
+            fail file_converter.convert_error("TIFF LZW data ended before the expected size")
+        }
+        if prev < 0i64 {
+            if code >= 256u64 { fail file_converter.convert_error("invalid TIFF LZW code") }
+            out.push(code.to_u8())
+            prev = code.to_i64()
+            continue
+        }
+        let first: u8 = 0u8
+        if code < next {
+            first = lzw_emit(code, prefix, suffix, mut rev, mut out, expected)?
+        } else if code == next {
+            let fb = lzw_emit(prev.to_u64(), prefix, suffix, mut rev, mut out, expected)?
+            if out.len() + 1u64 > expected {
+                fail file_converter.convert_error("TIFF LZW output exceeds the expected size")
+            }
+            out.push(fb)
+            first = fb
+        } else {
+            fail file_converter.convert_error("invalid TIFF LZW code")
+        }
+        if next < 4096u64 {
+            prefix[next] = prev.to_u64().to_u16()
+            suffix[next] = first
+            next += 1u64
+            if next == (1u64 << bits) - 1u64 && bits < 12u64 { bits += 1u64 }
+        }
+        prev = code.to_i64()
+    }
+    out
+}
+
+priv fn lzw_emit(
+    code: u64,
+    prefix: [u16],
+    suffix: [u8],
+    mut rev: [u8],
+    mut out: Vec<u8>,
+    expected: u64,
+) -> u8 fails { file_converter.ConvertError } {
+    let chain: u64 = 0u64
+    let c: u64 = code
+    while c >= 256u64 {
+        if chain >= 4096u64 { fail file_converter.convert_error("invalid TIFF LZW entry") }
+        rev[chain] = suffix[c]
+        chain += 1u64
+        c = prefix[c].to_u64()
+    }
+    if chain >= 4096u64 { fail file_converter.convert_error("invalid TIFF LZW entry") }
+    rev[chain] = suffix[c]
+    chain += 1u64
+    if out.len() + chain > expected {
+        fail file_converter.convert_error("TIFF LZW output exceeds the expected size")
+    }
+    let first = rev[chain - 1u64]
+    let i: u64 = chain
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    first
+}
+
+/// TIFF PackBits: signed control byte; 0..127 copies n+1 literals, -127..-1 repeats the next
+/// byte 1-n times, -128 is a no-op. Output stops once `expected` bytes are produced.
+pub fn packbits_decode(input: [u8], expected: u64) -> Vec<u8> fails { file_converter.ConvertError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(expected)
+    if expected == 0u64 { return out }
+    let at: u64 = 0u64
+    while out.len() < expected {
+        if at >= input.len() { fail file_converter.convert_error("truncated TIFF PackBits data") }
+        let control = input[at]
+        at += 1u64
+        if control < 128u8 {
+            let count = control.to_u64() + 1u64
+            if count > input.len() - at { fail file_converter.convert_error("truncated TIFF PackBits data") }
+            if count > expected - out.len() {
+                fail file_converter.convert_error("TIFF PackBits output exceeds the expected size")
+            }
+            let end = at + count
+            while at < end {
+                out.push(input[at])
+                at += 1u64
+            }
+        } else if control > 128u8 {
+            let count = 257u64 - control.to_u64()
+            if at >= input.len() { fail file_converter.convert_error("truncated TIFF PackBits data") }
+            let value = input[at]
+            at += 1u64
+            if count > expected - out.len() {
+                fail file_converter.convert_error("TIFF PackBits output exceeds the expected size")
+            }
+            for _ in 0..count { out.push(value) }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn add8(a: u8, b: u8) -> u8 { a + b }
+
+@overflow(wrap)
+priv fn add16(a: u16, b: u16) -> u16 { a + b }
+
+/// Undo TIFF predictor 2 (horizontal differencing) in place over `rows` rows of `pixels_per_row`
+/// pixels, each with `samples` samples of `bits` bits (8 or 16).
+pub fn unpredict(
+    mut raw: [u8],
+    rows: u64,
+    row_bytes: u64,
+    pixels_per_row: u64,
+    samples: u64,
+    bits: u64,
+    le: bool,
+) {
+    let count = pixels_per_row * samples
+    if bits == 8u64 {
+        for r in 0..rows {
+            let base = r * row_bytes
+            for i in samples..count {
+                let p = base + i
+                raw[p] = add8(raw[p], raw[p - samples])
+            }
+        }
+    } else {
+        for r in 0..rows {
+            let base = r * row_bytes
+            for i in samples..count {
+                let p = base + i * 2u64
+                let q = base + (i - samples) * 2u64
+                let prev = if le { std.bytes.load_u16_le(raw, q) } else { std.bytes.load_u16_be(raw, q) }
+                let cur = if le { std.bytes.load_u16_le(raw, p) } else { std.bytes.load_u16_be(raw, p) }
+                let value = add16(cur, prev)
+                if le {
+                    std.bytes.store_u16_le_slice(mut raw, p, value)
+                } else {
+                    std.bytes.store_u16_be_slice(mut raw, p, value)
+                }
+            }
+        }
+    }
+}

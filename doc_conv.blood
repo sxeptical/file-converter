@@ -1,0 +1,468 @@
+namespace file_converter.doc
+
+/// Largest output any document conversion may produce before failing.
+pub const MAX_OUTPUT_BYTES: u64 = 536_870_912
+
+pub fn convert_document(
+    input: str,
+    output: str,
+    from: file_converter.Format,
+    to: file_converter.Format,
+    verbose: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    if verbose {
+        file_converter.note(true, "Converting ${from.label()} → ${to.label()}: ${input} → ${output}")
+    }
+    if from == .Markdown {
+        if to == .Html {
+            md_to_html(input, output, verbose)?
+        } else if to == .Pdf {
+            md_to_pdf(input, output, verbose)?
+        } else {
+            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
+        }
+    } else if from == .Html {
+        if to == .Pdf {
+            html_to_pdf(input, output, verbose)?
+        } else if to == .Text {
+            html_to_text(input, output, verbose)?
+        } else {
+            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
+        }
+    } else if from == .Text {
+        if to == .Html {
+            text_to_html(input, output, verbose)?
+        } else if to == .Pdf {
+            text_to_pdf(input, output, verbose)?
+        } else {
+            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
+        }
+    } else if from == .Csv {
+        if to == .Json {
+            file_converter.doc.csv_to_json(input, output, verbose)?
+        } else if to == .Tsv {
+            file_converter.doc.csv_to_tsv(input, output, verbose)?
+        } else {
+            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
+        }
+    } else if from == .Json {
+        if to == .Csv {
+            file_converter.doc.json_to_csv(input, output, verbose)?
+        } else {
+            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
+        }
+    } else {
+        fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 and Rust whitespace helpers
+// ---------------------------------------------------------------------------
+
+/// Decodes the Unicode scalar starting at byte `at` of valid UTF-8 `s` and its byte length.
+pub fn doc_char_at(s: str, at: u64) -> (u32, u64) {
+    let b0 = s.byte(at)
+    if b0 < 0x80 { return (b0.to_u32(), 1u64) }
+    if b0 < 0xE0 {
+        let c: u32 = ((b0 & 0x1F).to_u32() << 6) | (s.byte(at + 1) & 0x3F).to_u32()
+        return (c, 2u64)
+    }
+    if b0 < 0xF0 {
+        let c: u32 = ((b0 & 0x0F).to_u32() << 12) | ((s.byte(at + 1) & 0x3F).to_u32() << 6) | (s.byte(at + 2) & 0x3F).to_u32()
+        return (c, 3u64)
+    }
+    let c: u32 = ((b0 & 0x07).to_u32() << 18) | ((s.byte(at + 1) & 0x3F).to_u32() << 12) | ((s.byte(at + 2) & 0x3F).to_u32() << 6) | (s.byte(at + 3) & 0x3F).to_u32()
+    (c, 4u64)
+}
+
+/// Rust's `char::is_whitespace`: the Unicode White_Space property.
+pub fn doc_is_ws(c: u32) -> bool {
+    if c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0x85 || c == 0xA0 || c == 0x1680 {
+        return true
+    }
+    if c >= 0x2000 && c <= 0x200A { return true }
+    c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Byte offset of the first non-whitespace scalar in `s` at or after `at`.
+pub fn doc_ws_skip(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n {
+        let (c, l) = doc_char_at(s, i)
+        if !doc_is_ws(c) { break }
+        i += l
+    }
+    i
+}
+
+/// Byte offset of the start of the scalar ending at `end`.
+pub fn doc_prev_char(s: str, end: u64) -> u64 {
+    let p = end - 1
+    while p > 0 && (s.byte(p) & 0xC0) == 0x80 { p -= 1 }
+    p
+}
+
+/// Byte offset just past the trailing whitespace of `s[from..to]` (scalar boundaries).
+pub fn doc_ws_rskip(s: str, from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from {
+        let p = doc_prev_char(s, end)
+        let (c, _) = doc_char_at(s, p)
+        if !doc_is_ws(c) { break }
+        end = p
+    }
+    end
+}
+
+/// Trimmed byte bounds of `s[start..end]` under Rust whitespace rules.
+pub fn doc_trim_bounds(s: str, start: u64, end: u64) -> (u64, u64) {
+    // Never scan past `end`: a run of blank lines would otherwise cost quadratic time.
+    let a = start
+    while a < end {
+        let (c, l) = doc_char_at(s, a)
+        if !doc_is_ws(c) { break }
+        a += l
+    }
+    if a >= end { return (a, a) }
+    let b = doc_ws_rskip(s, a, end)
+    (a, b)
+}
+
+/// True when `s[start..end]` is empty or only Unicode whitespace.
+pub fn doc_is_blank(s: str, start: u64, end: u64) -> bool {
+    let (a, b) = doc_trim_bounds(s, start, end)
+    a >= b
+}
+
+/// Word spans of `s[from..to]`, splitting on runs of Unicode whitespace.
+pub fn doc_word_spans(s: str, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i = from
+    while i < to {
+        let (c, l) = doc_char_at(s, i)
+        if doc_is_ws(c) {
+            i += l
+        } else {
+            let st = i
+            i += l
+            while i < to {
+                let (c2, l2) = doc_char_at(s, i)
+                if doc_is_ws(c2) { break }
+                i += l2
+            }
+            out.push((st, i))
+        }
+    }
+    out
+}
+
+/// Rust `str::lines`: splits on `\n`, drops a `\r` before each `\n`, and does not
+/// yield a final empty line after a trailing newline.
+pub fn doc_lines(s: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = s.len()
+    if n == 0 { return out }
+    let start: u64 = 0
+    for i in 0..n {
+        if s.byte(i) == '\n' {
+            let end: u64 = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push((start, end))
+            start = i + 1
+        }
+    }
+    if start < n { out.push((start, n)) }
+    out
+}
+
+/// Reads a UTF-8 input file; `what` is the original's display name for the format.
+pub fn doc_read_utf8(path: str, what: str) -> str needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    let bytes = file_converter.read_input(path)?
+    if !std.bytes.is_valid_utf8(bytes.view_of()) {
+        fail file_converter.convert_error("Failed to read ${what} file: ${path}: stream did not contain valid UTF-8")
+    }
+    bytes.to_str() ?? ""
+}
+
+/// Writes UTF-8 output bytes, enforcing the output-size bound.
+pub fn doc_write_bytes(path: str, bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    if bytes.len() > MAX_OUTPUT_BYTES {
+        fail file_converter.convert_error("Output is too large")
+    }
+    file_converter.write_output(path, bytes.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// HTML tag stripping and HTML escaping
+// ---------------------------------------------------------------------------
+
+/// Escapes `&`, `<`, `>`, `"` and `'`, like the original's chained `replace` calls.
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Lowercase scalar list of `s` (Unicode full lowercase, like Rust `str::to_lowercase`).
+/// Rust expands U+0130 to `i` + U+0307; Blood's simple lowercase maps it to `i`.
+fn doc_lower_scalars(s: str) -> Vec<u32> {
+    let lowered = std.text.lower(s)
+    let lcs = doc_scalars(lowered)
+    let ocs = doc_scalars(s)
+    let out: Vec<u32> = []
+    if lcs.len() == ocs.len() {
+        for k in 0..ocs.len() {
+            if ocs[k] == 0x0130 {
+                out.push(0x69)
+                out.push(0x0307)
+            } else {
+                out.push(lcs[k])
+            }
+        }
+        return out
+    }
+    // Fallback if the simple mapping changed scalar count: lowercase each scalar alone.
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, l) = doc_char_at(s, i)
+        if c == 0x0130 {
+            out.push(0x69)
+            out.push(0x0307)
+        } else {
+            let one = std.text.lower(s[i..i + l])
+            let j: u64 = 0
+            while j < one.len() {
+                let (d, dl) = doc_char_at(one, j)
+                out.push(d)
+                j += dl
+            }
+        }
+        i += l
+    }
+    out
+}
+
+fn doc_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let (c, l) = doc_char_at(s, i)
+        out.push(c)
+        i += l
+    }
+    out
+}
+
+fn doc_lower_starts(xs: Vec<u32>, at: u64, pat: str) -> bool {
+    let need = pat.len()
+    if at + need > xs.len() { return false }
+    for k in 0..need {
+        if xs[at + k] != pat.byte(k).to_u32() { return false }
+    }
+    true
+}
+
+fn doc_lower_ends(xs: Vec<u32>, from: u64, to: u64, pat: str) -> bool {
+    let need = pat.len()
+    if to < from + need { return false }
+    let base = to - need
+    for k in 0..need {
+        if xs[base + k] != pat.byte(k).to_u32() { return false }
+    }
+    true
+}
+
+/// The original's `strip_html_tags`, quirks included.
+pub fn strip_html_tags(html_input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let lower = doc_lower_scalars(html_input)
+    let n = html_input.len()
+
+    // Character boundaries and scalar values of the original string.
+    let cps = doc_scalars(html_input)
+    let starts: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let bi: u64 = 0
+    while bi < n {
+        let (_, l) = doc_char_at(html_input, bi)
+        starts.push(bi)
+        lens.push(l)
+        bi += l
+    }
+    let len = cps.len()
+    let in_tag = false
+    let in_script = false
+    let in_style = false
+    let i: u64 = 0
+    while i < len {
+        let c = cps[i]
+        if c == 60u32 {
+            if doc_lower_starts(lower, i, "<script") {
+                in_script = true
+            } else if doc_lower_starts(lower, i, "</script") {
+                in_script = false
+                i += 1
+                while i < len && cps[i] != 62u32 { i += 1 }
+                i += 1
+                continue
+            } else if doc_lower_starts(lower, i, "<style") {
+                in_style = true
+            } else if doc_lower_starts(lower, i, "</style") {
+                in_style = false
+                i += 1
+                while i < len && cps[i] != 62u32 { i += 1 }
+                i += 1
+                continue
+            }
+            in_tag = true
+        } else if c == 62u32 {
+            in_tag = false
+            let before_lo: u64 = if i >= 4 { i - 4 } else { 0 }
+            let has4: bool = i >= 4
+            if has4 && (
+                doc_lower_ends(lower, before_lo, i, "br")
+                || doc_lower_ends(lower, before_lo, i, "p")
+                || doc_lower_ends(lower, before_lo, i, "div")
+                || doc_lower_ends(lower, before_lo, i, "li")
+                || doc_lower_ends(lower, before_lo, i, "h1")
+                || doc_lower_ends(lower, before_lo, i, "h2")
+                || doc_lower_ends(lower, before_lo, i, "h3")
+                || doc_lower_ends(lower, before_lo, i, "h4")
+                || doc_lower_ends(lower, before_lo, i, "h5")
+                || doc_lower_ends(lower, before_lo, i, "h6")
+            ) {
+                out.push_byte('\n')
+            }
+        } else if !in_tag && !in_script && !in_style {
+            out.push_bytes(html_input[starts[i]..starts[i] + lens[i]])
+        }
+        i += 1
+    }
+
+    let text = out.to_str() ?? ""
+    let lines = doc_lines(text)
+    let cleaned = std.bytes.Bytes.new()
+    for li in 0..lines.len() {
+        if li > 0 { cleaned.push_byte('\n') }
+        let (ls, le) = lines[li]
+        let (a, b) = doc_trim_bounds(text, ls, le)
+        if a >= b { continue }
+        let words = doc_word_spans(text, a, b)
+        for wi in 0..words.len() {
+            if wi > 0 { cleaned.push_byte(' ') }
+            let (ws0, we0) = words[wi]
+            cleaned.push_bytes(text[ws0..we0])
+        }
+    }
+    cleaned.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Plain text to HTML
+// ---------------------------------------------------------------------------
+
+fn text_to_html(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let text = doc_read_utf8(input, "text")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<title>Converted Document</title>\n</head>\n<body>\n")
+    let lines = doc_lines(text)
+    for i in 0..lines.len() {
+        let (ls, le) = lines[i]
+        if doc_is_blank(text, ls, le) {
+            out.push_str("<br>\n")
+        } else {
+            out.push_str("<p>")
+            let line = text[ls..le]
+            for j in 0..line.len() {
+                let b = line.byte(j)
+                if b == '&' {
+                    out.push_str("&amp;")
+                } else if b == '<' {
+                    out.push_str("&lt;")
+                } else if b == '>' {
+                    out.push_str("&gt;")
+                } else if b == '"' {
+                    out.push_str("&quot;")
+                } else if b == '\'' {
+                    out.push_str("&#39;")
+                } else {
+                    out.push_byte(b)
+                }
+                if out.len() > MAX_OUTPUT_BYTES {
+                    fail file_converter.convert_error("Output is too large")
+                }
+            }
+            out.push_str("</p>\n")
+        }
+        if out.len() > MAX_OUTPUT_BYTES {
+            fail file_converter.convert_error("Output is too large")
+        }
+    }
+    out.push_str("</body>\n</html>")
+    doc_write_bytes(output, out)?
+    file_converter.note(verbose, "Converted text to HTML (${text.len()} chars)")
+}
+
+fn html_to_text(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let html = doc_read_utf8(input, "HTML")?
+    let plain_text = strip_html_tags(html)
+    let out = std.bytes.Bytes.new()
+    out.push_str(plain_text)
+    doc_write_bytes(output, out)?
+    file_converter.note(verbose, "Converted HTML to plain text (${plain_text.len()} chars)")
+}
+
+// ---------------------------------------------------------------------------
+// Markdown / HTML / text to PDF
+// ---------------------------------------------------------------------------
+
+fn write_plain_pdf(output: str, text: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let lines = doc_lines(text)
+    file_converter.doc.pdf_write(output, text, lines, verbose)?
+}
+
+fn text_to_pdf(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let text = doc_read_utf8(input, "text")?
+    write_plain_pdf(output, text, verbose)?
+    file_converter.note(verbose, "Converted text to PDF")
+}
+
+fn html_to_pdf(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let html = doc_read_utf8(input, "HTML")?
+    let plain_text = strip_html_tags(html)
+    write_plain_pdf(output, plain_text, verbose)?
+    file_converter.note(verbose, "Converted HTML to PDF")
+}
+
+fn md_to_html(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let md_content = doc_read_utf8(input, "Markdown")?
+    let html_output = render_markdown(md_content)?
+    let out = std.bytes.Bytes.new()
+    out.push_str(html_output)
+    doc_write_bytes(output, out)?
+    file_converter.note(verbose, "Converted ${md_content.len()} chars of Markdown to HTML")
+}
+
+fn md_to_pdf(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let md_content = doc_read_utf8(input, "Markdown")?
+    let html_output = render_markdown(md_content)?
+    let plain_text = strip_html_tags(html_output)
+    write_plain_pdf(output, plain_text, verbose)?
+    file_converter.note(verbose, "Converted Markdown to PDF (via HTML)")
+}

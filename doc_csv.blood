@@ -1,0 +1,513 @@
+namespace file_converter.doc
+
+// ---------------------------------------------------------------------------
+// CSV reading (Rust csv crate defaults: comma, double-quote, CR/LF/CRLF,
+// BOM stripped at start, blank lines skipped, strict UTF-8 and record lengths)
+// ---------------------------------------------------------------------------
+
+pub struct CsvErr {
+    pub message: str,
+}
+
+@derive(Copy)
+struct CsvState {
+    at: u64 = 0
+    line: u64 = 1
+    rec: u64 = 0
+    has_read: bool = false
+    last_byte: u64 = 0
+    last_line: u64 = 1
+}
+
+fn csv_err(msg: str) -> CsvErr {
+    CsvErr { message: msg.clone() }
+}
+
+fn csv_first_invalid(field: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    let n = field.len()
+    while i < n {
+        let b = field[i]
+        if b < 0x80 {
+            i += 1
+            continue
+        }
+        let need: u64 = if b >= 0xC2 && b <= 0xDF {
+            1u64
+        } else if b >= 0xE0 && b <= 0xEF {
+            2u64
+        } else if b >= 0xF0 && b <= 0xF4 {
+            3u64
+        } else {
+            return .Some(i)
+        }
+        if i + need >= n { return .Some(i) }
+        let b1 = field[i + 1]
+        if b1 < 0x80 || b1 > 0xBF { return .Some(i) }
+        if need >= 2 {
+            let b2 = field[i + 2]
+            if b2 < 0x80 || b2 > 0xBF { return .Some(i) }
+            if b == 0xE0 && b1 < 0xA0 { return .Some(i) }
+            if b == 0xED && b1 > 0x9F { return .Some(i) }
+            if b == 0xF0 && b1 < 0x90 { return .Some(i) }
+            if b == 0xF4 && b1 > 0x8F { return .Some(i) }
+        }
+        if need >= 3 {
+            let b3 = field[i + 3]
+            if b3 < 0x80 || b3 > 0xBF { return .Some(i) }
+        }
+        i += need + 1
+    }
+    .None
+}
+
+/// Reads one record into `buf` (concatenated unescaped fields) and `ends`
+/// (exclusive field end offsets in `buf`). Returns false at EOF.
+fn csv_next(
+    src: [u8],
+    mut st: CsvState,
+    mut buf: std.bytes.Bytes,
+    mut ends: Vec<u64>,
+) -> bool {
+    buf.clear()
+    ends.clear()
+    let n = src.len()
+    if !st.has_read {
+        st.has_read = true
+        if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+            st.at = 3
+        }
+    }
+    // Skip blank lines.
+    loop {
+        if st.at >= n { return false }
+        let b = src[st.at]
+        if b == '\n' {
+            st.at += 1
+            st.line += 1
+            continue
+        }
+        if b == '\r' {
+            st.at += 1
+            if st.at < n && src[st.at] == '\n' {
+                st.at += 1
+                st.line += 1
+            }
+            continue
+        }
+        break
+    }
+    let start_byte = st.at
+    let start_line = st.line
+    loop {
+        // Parse one field.
+        if st.at < n && src[st.at] == '"' {
+            st.at += 1
+            loop {
+                if st.at >= n { break }
+                let b = src[st.at]
+                if b == '"' {
+                    if st.at + 1 < n && src[st.at + 1] == '"' {
+                        buf.push_byte('"')
+                        st.at += 2
+                    } else {
+                        st.at += 1
+                        break
+                    }
+                } else {
+                    if b == '\n' { st.line += 1 }
+                    buf.push_byte(b)
+                    st.at += 1
+                }
+            }
+            // Bytes after a closing quote are literal until delimiter/terminator.
+            while st.at < n {
+                let b = src[st.at]
+                if b == ',' || b == '\r' || b == '\n' { break }
+                buf.push_byte(b)
+                st.at += 1
+            }
+        } else {
+            while st.at < n {
+                let b = src[st.at]
+                if b == ',' || b == '\r' || b == '\n' { break }
+                buf.push_byte(b)
+                st.at += 1
+            }
+        }
+        ends.push(buf.len())
+        if st.at >= n { break }
+        let b = src[st.at]
+        if b == ',' {
+            st.at += 1
+            continue
+        }
+        if b == '\r' {
+            st.at += 1
+            if st.at < n && src[st.at] == '\n' {
+                st.at += 1
+                st.line += 1
+            }
+        } else {
+            st.at += 1
+            st.line += 1
+        }
+        break
+    }
+    st.last_byte = start_byte
+    st.last_line = start_line
+    st.rec += 1
+
+    true
+}
+
+/// Validates a parsed record's fields as UTF-8, after length checks as the csv
+/// crate does for StringRecord.
+fn csv_validate(
+    buf: std.bytes.Bytes,
+    ends: Vec<u64>,
+    rec_idx: u64,
+    start_line: u64,
+    start_byte: u64,
+) -> () fails { CsvErr } {
+    let all = buf.view_of()
+    let prev: u64 = 0
+    for fi in 0..ends.len() {
+        let en = ends[fi]
+        let field = all[prev..en]
+        if !std.bytes.is_valid_utf8(field) {
+            let off = csv_first_invalid(field) ?? 0
+            fail csv_err("CSV parse error: record ${rec_idx} (line ${start_line}, field: ${fi}, byte: ${start_byte}): invalid utf-8: invalid UTF-8 in field ${fi} near byte index ${off}")
+        }
+        prev = en
+    }
+}
+
+fn csv_length_error(rec_idx: u64, line: u64, byte: u64, got: u64, expected: u64) -> CsvErr {
+    csv_err("CSV error: record ${rec_idx} (line: ${line}, byte: ${byte}): found record with ${got} fields, but the previous record has ${expected} fields")
+}
+
+fn csv_field_str(buf: std.bytes.Bytes, ends: Vec<u64>, idx: u64) -> str {
+    let start: u64 = if idx == 0 { 0 } else { ends[idx - 1] }
+    let all = buf.view_of()
+    std.text.from_utf8_slice(all[start..ends[idx]]) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// CSV writing (Rust csv writer defaults: `,` delimiter, `"` quote doubled,
+// `\n` terminator, quotes only when needed; an empty record or lone empty
+// field is written as `""`)
+// ---------------------------------------------------------------------------
+
+fn csv_needs_quotes(field: [u8]) -> bool {
+    for i in 0..field.len() {
+        let b = field[i]
+        if b == ',' || b == '"' || b == '\r' || b == '\n' { return true }
+    }
+    false
+}
+
+fn csv_write_field(mut out: std.bytes.Bytes, field: [u8], lone: bool) {
+    let empty = field.len() == 0
+    if (empty && lone) || csv_needs_quotes(field) {
+        out.push_byte('"')
+        for i in 0..field.len() {
+            let b = field[i]
+            if b == '"' { out.push_byte('"') }
+            out.push_byte(b)
+        }
+        out.push_byte('"')
+    } else {
+        out.push_bytes(field)
+    }
+}
+
+fn csv_write_headers(mut out: std.bytes.Bytes, headers: Vec<str>) {
+    if headers.len() == 0 {
+        out.push_str("\"\"\n")
+        return
+    }
+    for i in 0..headers.len() {
+        if i > 0 { out.push_byte(',') }
+        csv_write_field(mut out, headers[i], headers.len() == 1)
+    }
+    out.push_byte('\n')
+}
+
+fn json_num_from_i64(v: i64) -> JsonNum {
+    if v >= 0 { .Pos(v.to_u64()) } else { .Neg(v) }
+}
+
+fn csv_parse_field_value(field: str) -> Json {
+    let iv: Option<i64> = try {
+        .Some(std.num.parse_i64(field)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    if iv is .Some(n) {
+        return .Num(json_num_from_i64(n))
+    }
+    let fv: Option<f64> = try {
+        .Some(std.num.parse_f64(field)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if fv is .Some(x) {
+        if std.f64.is_finite(x) {
+            return .Num(.Float(x))
+        }
+        return .Null
+    }
+    if field == "true" { return .Bool(true) }
+    if field == "false" { return .Bool(false) }
+    .Str(field.clone())
+}
+
+// ---------------------------------------------------------------------------
+// CSV -> JSON
+// ---------------------------------------------------------------------------
+
+pub fn csv_to_json(
+    input: str,
+    output: str,
+    verbose: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let bytes = file_converter.read_input(input)?
+    let src = bytes.view_of()
+    let st = CsvState {}
+    let buf = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+
+    let headers: Vec<str> = []
+    let header_count: u64 = 0
+    let have_header = csv_next(src, mut st, mut buf, mut ends)
+    if have_header {
+        try {
+            csv_validate(buf, ends, st.rec - 1, st.last_line, st.last_byte)?
+        } catch {
+            CsvErr { message } => fail file_converter.convert_error("Failed to read CSV headers: ${message}")
+        }
+        header_count = ends.len()
+        for i in 0..ends.len() {
+            headers.push(csv_field_str(buf, ends, i))
+        }
+    }
+
+    // Stream each record straight into the pretty-JSON output buffer instead of
+    // retaining every record: memory stays input + output (both capped) rather
+    // than scaling with the number of parsed Json trees.
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    loop {
+        let more = csv_next(src, mut st, mut buf, mut ends)
+        if !more { break }
+        let got = ends.len()
+        if got != header_count {
+            let e = csv_length_error(st.rec - 1, st.last_line, st.last_byte, got, header_count)
+            fail file_converter.convert_error("Failed to read CSV record: ${e.message}")
+        }
+        try {
+            csv_validate(buf, ends, st.rec - 1, st.last_line, st.last_byte)?
+        } catch {
+            CsvErr { message } => fail file_converter.convert_error("Failed to read CSV record: ${message}")
+        }
+        let entries: Vec<(str, Json)> = []
+        let seen: Map<str, u64> = Map.new()
+        for i in 0..got {
+            let field = csv_field_str(buf, ends, i)
+            let value = csv_parse_field_value(field)
+            let key = headers[i]
+            if seen.lookup(key) is .Some(idx) {
+                entries[idx] = (key.clone(), value)
+            } else {
+                let idx = entries.len()
+                seen.insert(key.clone(), idx)
+                entries.push((key.clone(), value))
+            }
+        }
+        std.slice.sort_by(mut entries, |a, b| std.text.cmp(a.0, b.0))
+        if out.len() > MAX_OUTPUT_BYTES {
+            fail file_converter.convert_error("Output is too large")
+        }
+        if count == 0 {
+            out.push_str("[\n")
+        } else {
+            out.push_str(",\n")
+        }
+        out.push_str("  ")
+        json_write_pretty(mut out, .Obj(entries), 1u64)?
+        count += 1
+    }
+
+    if count == 0 {
+        out.push_str("[]")
+    } else {
+        out.push_str("\n]")
+    }
+    doc_write_bytes(output, out)?
+    file_converter.note(verbose, "Converted CSV to JSON (${count} records)")
+}
+
+// ---------------------------------------------------------------------------
+// CSV -> TSV
+// ---------------------------------------------------------------------------
+
+pub fn csv_to_tsv(
+    input: str,
+    output: str,
+    verbose: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let bytes = file_converter.read_input(input)?
+    let src = bytes.view_of()
+    let st = CsvState {}
+    let buf = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    let out = std.bytes.Bytes.new()
+
+    let header_count: u64 = 0
+    let have_header = csv_next(src, mut st, mut buf, mut ends)
+    if have_header {
+        header_count = ends.len()
+        let header_ok = try {
+            csv_validate(buf, ends, st.rec - 1, st.last_line, st.last_byte)?
+            true
+        } catch {
+            // The original ignores a header error in CSV -> TSV (`headers().ok()`).
+            CsvErr { .. } => false
+        }
+        if header_ok {
+            for i in 0..ends.len() {
+                if i > 0 { out.push_byte('\t') }
+                let start: u64 = if i == 0 { 0 } else { ends[i - 1] }
+                let all = buf.view_of()
+                out.push_bytes(all[start..ends[i]])
+            }
+            out.push_byte('\n')
+        }
+    } else {
+        // Empty input: csv's headers() is an empty StringRecord, joined to "".
+        out.push_byte('\n')
+        header_count = 0
+    }
+
+    let count: u64 = 0
+    loop {
+        let more = csv_next(src, mut st, mut buf, mut ends)
+        if !more { break }
+        let got = ends.len()
+        if got != header_count {
+            let e = csv_length_error(st.rec - 1, st.last_line, st.last_byte, got, header_count)
+            fail file_converter.convert_error("Failed to read CSV record: ${e.message}")
+        }
+        try {
+            csv_validate(buf, ends, st.rec - 1, st.last_line, st.last_byte)?
+        } catch {
+            CsvErr { message } => fail file_converter.convert_error("Failed to read CSV record: ${message}")
+        }
+        if out.len() > MAX_OUTPUT_BYTES {
+            fail file_converter.convert_error("Output is too large")
+        }
+        for i in 0..got {
+            if i > 0 { out.push_byte('\t') }
+            let start: u64 = if i == 0 { 0 } else { ends[i - 1] }
+            let all = buf.view_of()
+            out.push_bytes(all[start..ends[i]])
+        }
+        out.push_byte('\n')
+        count += 1
+    }
+    doc_write_bytes(output, out)?
+    file_converter.note(verbose, "Converted CSV to TSV (${count} records)")
+}
+
+// ---------------------------------------------------------------------------
+// JSON -> CSV
+// ---------------------------------------------------------------------------
+
+fn json_type_name(j: Json) -> str {
+    match j {
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Str(_) => "string",
+        .Num(_) => "number",
+        .Arr(_) => "sequence",
+        .Obj(_) => "map",
+    }
+}
+
+pub fn json_to_csv(
+    input: str,
+    output: str,
+    verbose: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+    let json_content = doc_read_utf8(input, "JSON")?
+    let root = try {
+        json_parse(json_content)?
+    } catch {
+        JsonError { message } => fail file_converter.convert_error("Failed to parse JSON (expected array of objects): ${message}")
+    }
+    let records: Vec<Json> = match root {
+        .Arr(xs) => xs,
+        _ => fail file_converter.convert_error("Failed to parse JSON (expected array of objects): invalid type: ${json_type_name(root)}, expected a sequence at line 1 column 0"),
+    }
+    if records.len() == 0 {
+        fail file_converter.convert_error("JSON array is empty")
+    }
+
+    let headers: Vec<str> = []
+    let header_idx: Map<str, u64> = Map.new()
+    for rec in records {
+        match rec {
+            .Obj(entries) => {
+                for e in entries {
+                    let key = e.0
+                    if !header_idx.contains(key) {
+                        let idx = headers.len()
+                        headers.push(key.clone())
+                        header_idx.insert(key.clone(), idx)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    csv_write_headers(mut out, headers)
+    let slots: Vec<u64> = []
+    for _ in 0..headers.len() { slots.push(u64.MAX) }
+    let tmp = std.bytes.Bytes.new()
+    for rec in records {
+        match rec {
+            .Obj(entries) => {
+                for i in 0..entries.len() {
+                    if header_idx.lookup(entries[i].0) is .Some(hi) {
+                        slots[hi] = i
+                    }
+                }
+                if headers.len() == 0 {
+                    out.push_str("\"\"\n")
+                } else {
+                    for hi in 0..headers.len() {
+                        if hi > 0 { out.push_byte(',') }
+                        if slots[hi] == u64.MAX {
+                            csv_write_field(mut out, b"", headers.len() == 1)
+                        } else {
+                            tmp.clear()
+                            json_field_into(mut tmp, entries[slots[hi]].1)?
+                            csv_write_field(mut out, tmp.view_of(), headers.len() == 1)
+                        }
+                    }
+                    out.push_byte('\n')
+                }
+                for elem in mut slots { elem = u64.MAX }
+                if out.len() > MAX_OUTPUT_BYTES {
+                    fail file_converter.convert_error("Output is too large")
+                }
+            },
+            _ => (),
+        }
+    }
+    doc_write_bytes(output, out)?
+    file_converter.note(verbose, "Converted JSON to CSV (${records.len()} records, ${headers.len()} columns)")
+}

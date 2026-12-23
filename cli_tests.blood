@@ -1,0 +1,38 @@
+namespace file_converter.cli
+
+fn argv(words: [str]) -> Vec<str> {
+    let v: Vec<str> = []
+    for w in words { v.push(w.clone()) }
+    v
+}
+
+fn refused(words: [str]) -> bool {
+    try {
+        let _ = parse(argv(words))?
+        false
+    } catch {
+        UsageError { .. } => true
+    }
+}
+
+test "parses the documented flags" {
+    let command = parse(argv(["convert", "-i", "a.png", "--output=b.jpg", "-q85", "--crf", "18", "-v", "-t", "jpg"]))?
+    assert command is .Convert(c) && c.input == "a.png" && c.output == "b.jpg" && c.to == "jpg" && c.from == "" && c.options.verbose && c.options.quality == .Some(85) && c.options.crf == .Some(18)
+}
+
+test "rejects bad command lines" {
+    assert refused(["convert", "-i", "a.png"])
+    assert refused(["convert", "-i", "a", "-o", "b", "-q", "256"])
+    assert refused(["convert", "-i", "a", "-o", "b", "--crf", "x"])
+    assert refused(["convert", "-i", "a", "-i", "a", "-o", "b"])
+    assert refused(["convert", "-é"])
+    assert refused(["frobnicate"])
+    assert refused(["list", "extra"])
+}
+
+test "help, version and list" {
+    assert parse(argv(["--help"]))? is .Help
+    assert parse(argv(["-V"]))? is .Version
+    assert parse(argv(["list"]))? is .List
+    assert list_text().contains("Markdown → PDF")
+}
