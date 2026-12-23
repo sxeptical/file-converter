@@ -109,6 +109,28 @@ fn last_lines(data: [u8]) -> str {
     std.text.from_utf8_lossy(data[start..end])
 }
 
+priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if std.path.normalize(a) == std.path.normalize(b) {
+        return true
+    }
+    let sa: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(a)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let sb: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(b)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if sa is .Some(sta) && sb is .Some(stb) {
+        if sta.file_id() is .Some(ia) && stb.file_id() is .Some(ib) {
+            return ia == ib
+        }
+    }
+    false
+}
+
 pub fn convert_video(
     input: str,
     output: str,
@@ -116,7 +138,10 @@ pub fn convert_video(
     to: file_converter.Format,
     crf: Option<u32>,
     verbose: bool,
-) needs { std.sys.Stdio, std.sys.Process } fails { file_converter.ConvertError } {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { file_converter.ConvertError } {
+    if is_same_file(input, output) {
+        fail file_converter.convert_error("Input and output refer to the same file: ${output}")
+    }
     if !ffmpeg_available() {
         fail file_converter.convert_error(missing_ffmpeg_message())
     }

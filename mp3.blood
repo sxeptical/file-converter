@@ -90,7 +90,7 @@ priv fn md_append(mut md: MainData, data: [u8], from: u64, to: u64) {
         let keep = 4096u64
         let s = end - keep
         for i in 0u64..keep { md.buf[i] = data[s + i] }
-        if md.len > keep { md.base += md.len - keep }
+        if md.len > keep { md.base = md.total + add - keep }
         md.len = keep
         md.total += add
         return
@@ -224,7 +224,7 @@ priv fn same_stream(a: Header, b: Header) -> bool {
     a.version == b.version && a.layer == b.layer && a.rate == b.rate && a.channels == b.channels
 }
 
-/// Finds the next complete frame at or after `from` matching `base`, or returns 0.
+/// Finds the next complete frame at or after `from` matching `base`, or returns `data.len() + 1`.
 priv fn find_frame(data: [u8], from: u64, base: Option<Header>) -> u64 {
     let p = from
     while p + 4 <= data.len() {
@@ -281,7 +281,9 @@ pub fn decode_mp3(data: [u8]) -> file_converter.Audio fails { file_converter.Con
                 1152
             } else if hdr.version == 3 { 1152 } else { 576 }
             let need = per_ch * hdr.channels.to_u64()
-            if out.len() + need > cap { break }
+            if out.len() + need > cap {
+                fail file_converter.convert_error("decoded audio exceeds the sample limit")
+            }
             let before = out.len()
             if hdr.layer == 3 {
                 file_converter.mp3.decode_layer3_frame(data, hdr, pos, ds, md, mut l3, mut out)

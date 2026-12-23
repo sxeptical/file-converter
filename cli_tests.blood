@@ -20,6 +20,16 @@ test "parses the documented flags" {
     assert command is .Convert(c) && c.input == "a.png" && c.output == "b.jpg" && c.to == "jpg" && c.from == "" && c.options.verbose && c.options.quality == .Some(85) && c.options.crf == .Some(18)
 }
 
+test "parses clustered short flags with verbose" {
+    let c1 = parse(argv(["convert", "-vv", "-i", "a.png", "-o", "b.jpg"]))?
+    assert c1 is .Convert(x) && x.options.verbose && x.input == "a.png" && x.output == "b.jpg"
+    assert parse(argv(["convert", "-vh"]))? is .Help
+    let c2 = parse(argv(["convert", "-vi", "a.png", "-o=b.jpg"]))?
+    assert c2 is .Convert(x) && x.options.verbose && x.input == "a.png" && x.output == "b.jpg"
+    let c3 = parse(argv(["convert", "-i", "a.png", "-vo=b.jpg"]))?
+    assert c3 is .Convert(x) && x.options.verbose && x.input == "a.png" && x.output == "b.jpg"
+}
+
 test "rejects bad command lines" {
     assert refused(["convert", "-i", "a.png"])
     assert refused(["convert", "-i", "a", "-o", "b", "-q", "256"])

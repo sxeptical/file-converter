@@ -50,9 +50,41 @@ test "magic bytes" {
     assert magic(b"%PDF-1.4") is .Some(.Pdf)
     assert magic(b"RIFF\x00\x00\x00\x00WAVE") is .Some(.Wav)
     assert magic(b"RIFF\x00\x00\x00\x00WEBP") is .Some(.WebP)
+    assert magic(b"RIFF\x00\x00\x00\x00AVI ") is .Some(.Avi)
+    assert magic(b"FORM\x00\x00\x00\x00AIFF") is .Some(.Aiff)
+    assert magic(b"FORM\x00\x00\x00\x00AIFC") is .Some(.Aiff)
+    assert magic(b"\x00\x00\x00\x18ftypisom") is .Some(.Mp4)
+    assert magic(b"\x00\x00\x00\x14ftypqt  ") is .Some(.Mov)
+    assert magic(b"\xFF\xFD\x80\x04") is .Some(.Mp3)
+    assert magic(b"\xFF\xFA\x90\x64") is .Some(.Mp3)
     assert magic(b"MM\x00\x2A") is .Some(.Tiff)
     assert magic(b"\x00").is_none()
     assert format_from_magic_bytes(b"\x89PNG").is_none()
+}
+
+test "detect_format reads 12-byte files" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("fc-core-detect")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.test.TempDir.join(dir, "tiny.bin")?
+        std.sys.Fs.write(path, b"RIFF\x00\x00\x00\x00WEBP")?
+        assert detect_format(path)? == .WebP
+    }
+}
+
+test "write_output replaces files atomically and rejects missing dirs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("fc-core-write")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.test.TempDir.join(dir, "out.txt")?
+        write_output(path, b"first")?
+        assert std.sys.Fs.read_text(path)? == "first"
+        write_output(path, b"second")?
+        assert std.sys.Fs.read_text(path)? == "second"
+        let missing = std.test.TempDir.join(dir, "no-such-dir/out.txt")?
+        let failed = try { write_output(missing, b"x")?; false } catch { ConvertError { .. } => true }
+        assert failed
+    }
 }
 
 test "path extensions follow Path::extension" {

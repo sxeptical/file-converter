@@ -93,10 +93,25 @@ test "typed input with a known extension detects without touching the file" {
     apply_typed_input(mut s, "/tmp/photo.PNG")
     assert s.detected_format is .Some(.Png)
     assert s.status == "Detected: PNG (Image)"
+    apply_typed_input(mut s, "/tmp/noext")
+    assert s.detected_format.is_none()
+    assert s.valid_outputs.is_empty()
+    assert s.selected_output.is_none()
+    assert s.status == ""
     let u = State {}
     apply_typed_input(mut u, "/tmp/noext")
     assert u.detected_format.is_none()
     assert u.status == ""
+}
+
+test "typing output path updates selected format when valid" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .OutputChanged { value: "/tmp/clip.webm" }, mut cmds)
+        assert s.output_path == "/tmp/clip.webm"
+        assert s.selected_output is .Some(.Webm)
+    }
 }
 
 test "jobs carry quality for images and CRF for video only" {
@@ -136,6 +151,8 @@ test "status colours match the original" {
     let s = State {}
     assert status_color(s) == ui.Color.srgb(60u8, 180u8, 80u8, 1.0)
     s.status = "Error: nope"
+    assert status_color(s) == ui.Color.srgb(220u8, 80u8, 80u8, 1.0)
+    s.status = "Could not detect format: unknown"
     assert status_color(s) == ui.Color.srgb(220u8, 80u8, 80u8, 1.0)
     s.converting = true
     assert status_color(s) == ui.Color.srgb(100u8, 160u8, 255u8, 1.0)
@@ -255,14 +272,10 @@ fn drive_headless_conversion(input: str, output: str) -> (str, bool) needs { std
 
 test "clicking through Browse, Save As and Convert converts mp4 to mkv" {
     provide { std.sys.Host, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir = "/private/tmp/fc_gui_test"
-        let input = "${dir}/clip.mp4"
-        let output = "${dir}/clip.mkv"
-        try {
-            std.sys.Fs.make_dir_all(dir)?
-        } catch {
-            std.sys.IoError { .. } => assert false
-        }
+        let dir = std.test.TempDir.with_prefix("fc-gui-test")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "clip.mp4")?
+        let output = std.test.TempDir.join(dir, "clip.mkv")?
         if !file_converter.video.ffmpeg_available() {
             return
         }

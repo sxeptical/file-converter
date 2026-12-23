@@ -45,6 +45,29 @@ test "decodes AIFF" {
     assert audio.samples[1] == 0.5
 }
 
+test "AIFF decoding ignores trailing chunks after SSND" {
+    let data: Vec<u8> = []
+    for b in TINY_AIFF { data.push(b) }
+    // Increase FORM size by 12 bytes for the trailing ANNO chunk.
+    data[7] = 0x3Eu8
+    for b in b"ANNO\x00\x00\x00\x04test" { data.push(b) }
+    let audio = decode_audio_bytes(data.view_of(), .Aiff)?
+    assert audio.samples.len() == 2
+}
+
+test "non-WAV audio output error does not mention Rust" {
+    provide { std.sys.Host } {
+        let msg = try {
+            convert_audio("in.mp3", "out.flac", .Mp3, .Flac, false)?
+            ""
+        } catch {
+            file_converter.ConvertError { message } => message
+        }
+        assert !msg.is_empty()
+        assert !msg.contains("Rust")
+    }
+}
+
 test "skips a leading ID3v2 tag" {
     let data: Vec<u8> = []
     for b in b"ID3\x04\x00\x00\x00\x00\x00\x02\x00\x00" { data.push(b) }

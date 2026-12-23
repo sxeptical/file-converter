@@ -40,7 +40,7 @@ pub fn convert_audio(
 ) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     if to != .Wav {
         fail file_converter.convert_error(
-            "Audio encoding to ${to.label()} is not supported in pure Rust. Only WAV output is currently supported. Use ffmpeg for other audio encoding.",
+            "Audio encoding to ${to.label()} is not supported. Only WAV output is currently supported. Use ffmpeg for other audio encoding.",
         )
     }
     file_converter.note(verbose, "Decoding audio: ${input}")

@@ -39,8 +39,19 @@ pub fn format_from_magic_bytes(bytes: [u8]) -> Option<Format> {
         let tail = bytes[8..12]
         if starts_with_bytes(tail, b"WEBP") { return .Some(.WebP) }
         if starts_with_bytes(tail, b"WAVE") { return .Some(.Wav) }
+        if starts_with_bytes(tail, b"AVI ") { return .Some(.Avi) }
     }
-    if starts_with_bytes(bytes, b"ID3") || starts_with_bytes(bytes, b"\xFF\xFB") || starts_with_bytes(bytes, b"\xFF\xF3") || starts_with_bytes(bytes, b"\xFF\xF2") {
+    if starts_with_bytes(bytes, b"FORM") {
+        let tail = bytes[8..12]
+        if starts_with_bytes(tail, b"AIFF") || starts_with_bytes(tail, b"AIFC") {
+            return .Some(.Aiff)
+        }
+    }
+    if starts_with_bytes(bytes[4..8], b"ftyp") {
+        if starts_with_bytes(bytes[8..12], b"qt  ") { return .Some(.Mov) }
+        return .Some(.Mp4)
+    }
+    if starts_with_bytes(bytes, b"ID3") || file_converter.mp3.parse_header(bytes, 0).is_some() {
         return .Some(.Mp3)
     }
     if starts_with_bytes(bytes, b"fLaC") { return .Some(.Flac) }
@@ -54,17 +65,20 @@ pub fn detect_format(path: str) -> Format needs { std.sys.Fs } fails { ConvertEr
     if path_extension(path) is .Some(ext) {
         if format_from_extension(ext) is .Some(f) { return f }
     }
-    let header: Vec<u8> = []
+    let buf = std.bytes.Bytes.new()
     try {
         let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
-        header = std.sys.Fs.read_exact_at(fd, 0, 16)?
+        while buf.len() < 16u64 {
+            let n = std.sys.Fs.read_at(fd, buf.len(), 16u64 - buf.len(), mut buf)?
+            if n == 0u64 { break }
+        }
     } catch {
         std.sys.IoError { .. } => fail convert_error("Failed to read file header: ${path}")
     }
-    if header.len() < 16 {
+    if buf.len() == 0u64 {
         fail convert_error("Failed to read file header: ${path}")
     }
-    if format_from_magic_bytes(header) is .Some(f) { return f }
+    if format_from_magic_bytes(buf.view_of()) is .Some(f) { return f }
     fail convert_error("Could not detect format for: ${path}")
 }

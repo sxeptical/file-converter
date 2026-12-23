@@ -6,3 +6,9 @@ test "characters the PDF font lacks show as question marks" {
     winansi_hex(mut out, b"a\xe4\xb8\xad\xe2\x80\x8bb")
     assert (out.to_str()?) == "613F62"
 }
+
+test "WinAnsi encodes bullet and non-breaking space" {
+    let out = std.bytes.Bytes.new()
+    winansi_hex(mut out, b"\xe2\x80\xa2\xc2\xa0")
+    assert (out.to_str()?) == "95A0"
+}

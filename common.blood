@@ -16,8 +16,8 @@ pub struct Audio {
 /// Largest input file any converter reads (256 MiB).
 pub const MAX_INPUT_BYTES: u64 = 268_435_456
 
-/// Largest decoded image, in pixels (100 million).
-pub const MAX_IMAGE_PIXELS: u64 = 100_000_000
+/// Largest decoded image, in pixels (67,108,864, matching `image.MAX_RASTER_PIXELS`).
+pub const MAX_IMAGE_PIXELS: u64 = 67_108_864
 
 /// Largest decoded audio, in interleaved samples (about 50 minutes of 44.1 kHz stereo).
 pub const MAX_AUDIO_SAMPLES: u64 = 268_435_456
@@ -37,19 +37,108 @@ pub fn read_input(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Con
     }
 }
 
-/// Writes `bytes` to `path` like Rust's `File::create`: truncates in place, follows
-/// symbolic links, keeps an existing file's permissions, and fails on a read-only file.
-pub fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ConvertError } {
-    let fd = try {
-        std.sys.Fs.open(path, .Truncate)?
-    } catch {
-        std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${path}")
-    }
-    defer std.sys.Fs.close_quiet(move fd)
+/// Removes `path` if it exists, returning whether removal succeeded.
+pub fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
     try {
-        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.remove(path)?
+        true
     } catch {
-        std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${path}")
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Returns true when `path` should be written in place (symlinks and non-regular files),
+/// fails if `path` is an existing read-only regular file, and returns false otherwise so
+/// callers write atomically via a temporary file and rename.
+pub fn should_write_in_place(path: str) -> bool needs { std.sys.Fs } fails { ConvertError } {
+    let is_link = try {
+        let _ = std.sys.Fs.read_link(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if is_link { return true }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st_opt is .Some(st) {
+        if st.kind != .File { return true }
+        if st.mode != 0u16 && (st.mode & 0o222u16) == 0u16 {
+            fail convert_error("Failed to write output file: ${path}")
+        }
+    }
+    false
+}
+
+/// Creates a new uniquely named temporary file in the same directory as `path`.
+pub fn open_atomic_temp(path: str) -> (std.os.Fd, str) needs { std.sys.Fs } fails { ConvertError } {
+    let dir = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => "."
+    }
+    if dir.is_empty() {
+        dir = "."
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed("file-convert")
+    for attempt in 0u64..64u64 {
+        let tmp = std.path.join(dir, ".file-convert.${pid}.${seed.wrapping_add(attempt)}.tmp")
+        let opened = try std.sys.Fs.open(tmp, .CreateNew)
+        match move opened {
+            .Ok(fd) => return (move fd, tmp),
+            .Err(e) => {
+                if e.kind == .Exists { continue }
+                fail convert_error("Failed to write output file: ${path}")
+            }
+        }
+    }
+    fail convert_error("Failed to write output file: ${path}")
+}
+
+/// Writes `bytes` to `path`. Regular and new files are written atomically via a
+/// temporary file in the same directory and renamed into place; symlinks and
+/// non-regular files are truncated in place.
+pub fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ConvertError } {
+    if should_write_in_place(path)? {
+        let fd = try {
+            std.sys.Fs.open(path, .Truncate)?
+        } catch {
+            std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${path}")
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        try {
+            std.sys.Fs.write_all(fd, bytes)?
+        } catch {
+            std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${path}")
+        }
+        return
+    }
+    let (fd, tmp) = open_atomic_temp(path)?
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let close_ok = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok || !close_ok {
+        let _ = remove_quiet(tmp)
+        fail convert_error("Failed to write output file: ${path}")
+    }
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = remove_quiet(tmp)
+            fail convert_error("Failed to write output file: ${path}")
+        }
     }
 }
 

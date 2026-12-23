@@ -19,3 +19,20 @@ test "a path with spaces and shell characters stays one argument" {
 test "missing ffmpeg is reported" {
     assert missing_ffmpeg_message().contains("brew install ffmpeg")
 }
+
+test "convert_video refuses same input and output file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("fc-video-same")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.test.TempDir.join(dir, "clip.mp4")?
+        std.sys.Fs.write(path, b"keep-me")?
+        let msg = try {
+            convert_video(path, path, .Mp4, .Mkv, .None, false)?
+            ""
+        } catch {
+            file_converter.ConvertError { message } => message
+        }
+        assert msg.contains("Input and output refer to the same file")
+        assert std.sys.Fs.read_text(path)? == "keep-me"
+    }
+}

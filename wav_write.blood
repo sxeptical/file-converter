@@ -56,22 +56,14 @@ priv fn build_wav_header(
     out
 }
 
-/// Creates or truncates `output` like Rust's File::create and streams a 16-bit PCM WAV into it.
-pub fn wav_write_file(
-    output: str,
+priv fn write_wav_stream(
+    fd: std.os.Fd,
+    header: [u8],
     audio: file_converter.Audio,
+    output: str,
 ) needs { std.sys.Fs } fails { file_converter.ConvertError } {
-    let header = build_wav_header(audio.rate, audio.channels, audio.samples.len())?
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open(output, std.sys.OpenHow.Truncate)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail file_converter.convert_error(
-            "Failed to create WAV file: ${output}: ${kind}",
-        )
-    }
-    defer std.sys.Fs.close_quiet(move fd)
     try {
-        std.sys.Fs.write_all(fd, header.view_of())?
+        std.sys.Fs.write_all(fd, header)?
     } catch {
         std.sys.IoError { kind, .. } => fail file_converter.convert_error(
             "Failed to create WAV file: ${output}: ${kind}",
@@ -94,5 +86,60 @@ pub fn wav_write_file(
             )
         }
         buf.clear()
+    }
+}
+
+/// Writes a 16-bit PCM WAV to `output`. Regular and new files are written atomically via
+/// a temporary file in the same directory and renamed into place; symlinks and non-regular
+/// files are truncated in place.
+pub fn wav_write_file(
+    output: str,
+    audio: file_converter.Audio,
+) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    let header = build_wav_header(audio.rate, audio.channels, audio.samples.len())?
+    if file_converter.should_write_in_place(output)? {
+        let fd: std.os.Fd = try {
+            std.sys.Fs.open(output, std.sys.OpenHow.Truncate)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail file_converter.convert_error(
+                "Failed to create WAV file: ${output}: ${kind}",
+            )
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        write_wav_stream(fd, header.view_of(), audio, output)?
+        return
+    }
+    let (fd, tmp) = file_converter.open_atomic_temp(output)?
+    let write_err: Option<file_converter.ConvertError> = try {
+        write_wav_stream(fd, header.view_of(), audio, output)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let close_err: Option<file_converter.ConvertError> = try {
+        std.sys.Fs.close(move fd)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(file_converter.convert_error(
+            "Failed to create WAV file: ${output}: ${kind}",
+        ))
+    }
+    if write_err is .Some(e) {
+        let _ = file_converter.remove_quiet(tmp)
+        fail e
+    }
+    if close_err is .Some(e) {
+        let _ = file_converter.remove_quiet(tmp)
+        fail e
+    }
+    try {
+        std.sys.Fs.rename(tmp, output)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = file_converter.remove_quiet(tmp)
+            fail file_converter.convert_error(
+                "Failed to create WAV file: ${output}: ${kind}",
+            )
+        }
     }
 }

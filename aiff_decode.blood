@@ -147,10 +147,13 @@ pub fn aiff_decode(data: [u8]) -> file_converter.Audio fails { file_converter.Co
     if offset != 0u32 || block_size != 0u32 {
         fail audio_err("unsupported feature: riff: No support for AIFF block-aligned data")
     }
+    if ssnd_size < 8u64 {
+        fail audio_err("malformed stream: aiff: malformed SSND chunk")
+    }
     let audio_start: u64 = ssnd_payload + 8u64
     let available: u64 = if audio_start >= data.len() { 0u64 } else { data.len() - audio_start }
-    // The reference stream length starts at the audio bytes but uses the whole SSND chunk size.
-    let audio_len: u64 = if ssnd_size < available { ssnd_size } else { available }
+    let payload_bytes: u64 = ssnd_size - 8u64
+    let audio_len: u64 = if payload_bytes < available { payload_bytes } else { available }
     let bps: u64 = if fmt.kind == 3u8 || fmt.kind == 4u8 {
         1u64
     } else {

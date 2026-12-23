@@ -22,15 +22,15 @@ fn fmt_coord(x: f64) -> str {
     s
 }
 
-/// lopdf's `WIN_ANSI_ENCODING` inverted (first byte wins); scalars outside it answer `.None`.
+/// Standard PDF WinAnsiEncoding (ISO 32000-1, Annex D.2); scalars outside it answer `.None`.
 fn winansi_byte(cp: u32) -> Option<u8> {
     if cp >= 0x20 && cp <= 0x7E { return .Some(cp.to_u8()) }
-    if cp >= 0xA1 && cp <= 0xFF {
+    if cp >= 0xA0 && cp <= 0xFF {
         if cp == 0xAD { return .None }
         return .Some(cp.to_u8())
     }
     match cp {
-        0x2022 => .Some(0x7F),
+        0x2022 => .Some(0x95),
         0x20AC => .Some(0x80),
         0x201A => .Some(0x82),
         0x0192 => .Some(0x83),

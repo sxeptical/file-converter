@@ -13,46 +13,17 @@ pub fn convert_document(
     if verbose {
         file_converter.note(true, "Converting ${from.label()} → ${to.label()}: ${input} → ${output}")
     }
-    if from == .Markdown {
-        if to == .Html {
-            md_to_html(input, output, verbose)?
-        } else if to == .Pdf {
-            md_to_pdf(input, output, verbose)?
-        } else {
-            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
-        }
-    } else if from == .Html {
-        if to == .Pdf {
-            html_to_pdf(input, output, verbose)?
-        } else if to == .Text {
-            html_to_text(input, output, verbose)?
-        } else {
-            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
-        }
-    } else if from == .Text {
-        if to == .Html {
-            text_to_html(input, output, verbose)?
-        } else if to == .Pdf {
-            text_to_pdf(input, output, verbose)?
-        } else {
-            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
-        }
-    } else if from == .Csv {
-        if to == .Json {
-            file_converter.doc.csv_to_json(input, output, verbose)?
-        } else if to == .Tsv {
-            file_converter.doc.csv_to_tsv(input, output, verbose)?
-        } else {
-            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
-        }
-    } else if from == .Json {
-        if to == .Csv {
-            file_converter.doc.json_to_csv(input, output, verbose)?
-        } else {
-            fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
-        }
-    } else {
-        fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}")
+    match (from, to) {
+        (.Markdown, .Html) => md_to_html(input, output, verbose)?,
+        (.Markdown, .Pdf) => md_to_pdf(input, output, verbose)?,
+        (.Html, .Pdf) => html_to_pdf(input, output, verbose)?,
+        (.Html, .Text) => html_to_text(input, output, verbose)?,
+        (.Text, .Html) => text_to_html(input, output, verbose)?,
+        (.Text, .Pdf) => text_to_pdf(input, output, verbose)?,
+        (.Csv, .Json) => file_converter.doc.csv_to_json(input, output, verbose)?,
+        (.Csv, .Tsv) => file_converter.doc.csv_to_tsv(input, output, verbose)?,
+        (.Json, .Csv) => file_converter.doc.json_to_csv(input, output, verbose)?,
+        _ => fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}"),
     }
 }
 
@@ -197,9 +168,8 @@ pub fn doc_write_bytes(path: str, bytes: std.bytes.Bytes) needs { std.sys.Fs } f
 // HTML tag stripping and HTML escaping
 // ---------------------------------------------------------------------------
 
-/// Escapes `&`, `<`, `>`, `"` and `'`, like the original's chained `replace` calls.
-pub fn escape_html(s: str) -> str {
-    let out = std.bytes.Bytes.new()
+/// Escapes `&`, `<`, `>`, `"` and `'` into `out`, stopping once `MAX_OUTPUT_BYTES` is exceeded.
+fn escape_html_into(mut out: std.bytes.Bytes, s: str) {
     for i in 0..s.len() {
         let b = s.byte(i)
         if b == '&' {
@@ -215,47 +185,19 @@ pub fn escape_html(s: str) -> str {
         } else {
             out.push_byte(b)
         }
+        if out.len() > MAX_OUTPUT_BYTES { return }
     }
+}
+
+/// Escapes `&`, `<`, `>`, `"` and `'`, like the original's chained `replace` calls.
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    escape_html_into(mut out, s)
     out.to_str() ?? ""
 }
 
-/// Lowercase scalar list of `s` (Unicode full lowercase, like Rust `str::to_lowercase`).
-/// Rust expands U+0130 to `i` + U+0307; Blood's simple lowercase maps it to `i`.
-fn doc_lower_scalars(s: str) -> Vec<u32> {
-    let lowered = std.text.lower(s)
-    let lcs = doc_scalars(lowered)
-    let ocs = doc_scalars(s)
-    let out: Vec<u32> = []
-    if lcs.len() == ocs.len() {
-        for k in 0..ocs.len() {
-            if ocs[k] == 0x0130 {
-                out.push(0x69)
-                out.push(0x0307)
-            } else {
-                out.push(lcs[k])
-            }
-        }
-        return out
-    }
-    // Fallback if the simple mapping changed scalar count: lowercase each scalar alone.
-    let i: u64 = 0
-    while i < s.len() {
-        let (c, l) = doc_char_at(s, i)
-        if c == 0x0130 {
-            out.push(0x69)
-            out.push(0x0307)
-        } else {
-            let one = std.text.lower(s[i..i + l])
-            let j: u64 = 0
-            while j < one.len() {
-                let (d, dl) = doc_char_at(one, j)
-                out.push(d)
-                j += dl
-            }
-        }
-        i += l
-    }
-    out
+fn ascii_lower_cp(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
 }
 
 fn doc_scalars(s: str) -> Vec<u32> {
@@ -269,21 +211,21 @@ fn doc_scalars(s: str) -> Vec<u32> {
     out
 }
 
-fn doc_lower_starts(xs: Vec<u32>, at: u64, pat: str) -> bool {
+fn cps_ascii_starts(cps: Vec<u32>, at: u64, pat: str) -> bool {
     let need = pat.len()
-    if at + need > xs.len() { return false }
+    if at + need > cps.len() { return false }
     for k in 0..need {
-        if xs[at + k] != pat.byte(k).to_u32() { return false }
+        if ascii_lower_cp(cps[at + k]) != pat.byte(k).to_u32() { return false }
     }
     true
 }
 
-fn doc_lower_ends(xs: Vec<u32>, from: u64, to: u64, pat: str) -> bool {
+fn cps_ascii_ends(cps: Vec<u32>, from: u64, to: u64, pat: str) -> bool {
     let need = pat.len()
     if to < from + need { return false }
     let base = to - need
     for k in 0..need {
-        if xs[base + k] != pat.byte(k).to_u32() { return false }
+        if ascii_lower_cp(cps[base + k]) != pat.byte(k).to_u32() { return false }
     }
     true
 }
@@ -291,7 +233,6 @@ fn doc_lower_ends(xs: Vec<u32>, from: u64, to: u64, pat: str) -> bool {
 /// The original's `strip_html_tags`, quirks included.
 pub fn strip_html_tags(html_input: str) -> str {
     let out = std.bytes.Bytes.new()
-    let lower = doc_lower_scalars(html_input)
     let n = html_input.len()
 
     // Character boundaries and scalar values of the original string.
@@ -313,17 +254,17 @@ pub fn strip_html_tags(html_input: str) -> str {
     while i < len {
         let c = cps[i]
         if c == 60u32 {
-            if doc_lower_starts(lower, i, "<script") {
+            if cps_ascii_starts(cps, i, "<script") {
                 in_script = true
-            } else if doc_lower_starts(lower, i, "</script") {
+            } else if cps_ascii_starts(cps, i, "</script") {
                 in_script = false
                 i += 1
                 while i < len && cps[i] != 62u32 { i += 1 }
                 i += 1
                 continue
-            } else if doc_lower_starts(lower, i, "<style") {
+            } else if cps_ascii_starts(cps, i, "<style") {
                 in_style = true
-            } else if doc_lower_starts(lower, i, "</style") {
+            } else if cps_ascii_starts(cps, i, "</style") {
                 in_style = false
                 i += 1
                 while i < len && cps[i] != 62u32 { i += 1 }
@@ -336,16 +277,16 @@ pub fn strip_html_tags(html_input: str) -> str {
             let before_lo: u64 = if i >= 4 { i - 4 } else { 0 }
             let has4: bool = i >= 4
             if has4 && (
-                doc_lower_ends(lower, before_lo, i, "br")
-                || doc_lower_ends(lower, before_lo, i, "p")
-                || doc_lower_ends(lower, before_lo, i, "div")
-                || doc_lower_ends(lower, before_lo, i, "li")
-                || doc_lower_ends(lower, before_lo, i, "h1")
-                || doc_lower_ends(lower, before_lo, i, "h2")
-                || doc_lower_ends(lower, before_lo, i, "h3")
-                || doc_lower_ends(lower, before_lo, i, "h4")
-                || doc_lower_ends(lower, before_lo, i, "h5")
-                || doc_lower_ends(lower, before_lo, i, "h6")
+                cps_ascii_ends(cps, before_lo, i, "br")
+                || cps_ascii_ends(cps, before_lo, i, "p")
+                || cps_ascii_ends(cps, before_lo, i, "div")
+                || cps_ascii_ends(cps, before_lo, i, "li")
+                || cps_ascii_ends(cps, before_lo, i, "h1")
+                || cps_ascii_ends(cps, before_lo, i, "h2")
+                || cps_ascii_ends(cps, before_lo, i, "h3")
+                || cps_ascii_ends(cps, before_lo, i, "h4")
+                || cps_ascii_ends(cps, before_lo, i, "h5")
+                || cps_ascii_ends(cps, before_lo, i, "h6")
             ) {
                 out.push_byte('\n')
             }
@@ -388,25 +329,9 @@ fn text_to_html(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.
             out.push_str("<br>\n")
         } else {
             out.push_str("<p>")
-            let line = text[ls..le]
-            for j in 0..line.len() {
-                let b = line.byte(j)
-                if b == '&' {
-                    out.push_str("&amp;")
-                } else if b == '<' {
-                    out.push_str("&lt;")
-                } else if b == '>' {
-                    out.push_str("&gt;")
-                } else if b == '"' {
-                    out.push_str("&quot;")
-                } else if b == '\'' {
-                    out.push_str("&#39;")
-                } else {
-                    out.push_byte(b)
-                }
-                if out.len() > MAX_OUTPUT_BYTES {
-                    fail file_converter.convert_error("Output is too large")
-                }
+            escape_html_into(mut out, text[ls..le])
+            if out.len() > MAX_OUTPUT_BYTES {
+                fail file_converter.convert_error("Output is too large")
             }
             out.push_str("</p>\n")
         }

@@ -103,22 +103,24 @@ fn parse_convert(args: Vec<str>) -> Command fails { UsageError } {
                 attached = true
             }
         } else {
-            if !arg.is_char_boundary(2) {
+            let k: u64 = 1u64
+            while k < arg.len() && arg.byte(k) == 'v' {
+                verbose = true
+                k += 1u64
+            }
+            if k == arg.len() {
+                continue
+            }
+            if !arg.is_char_boundary(k + 1u64) {
                 fail usage("unexpected argument '${arg}'")
             }
-            name = arg[0..2].clone()
-            if name == "-v" {
-                verbose = true
-                let rest: str = arg[2..].clone()
-                name = "-${rest}"
-                if name.len() > 2 && name.is_char_boundary(2) {
-                    value = name[2..].clone()
-                    attached = true
-                    name = name[0..2].clone()
-                }
-            } else if arg.len() > 2 {
-                let start: u64 = 2
-                if arg.byte(2) == '=' { start = 3 }
+            name = "-${arg[k..k + 1u64]}"
+            if name == "-h" && k + 1u64 == arg.len() {
+                return .Help
+            }
+            if k + 1u64 < arg.len() {
+                let start: u64 = k + 1u64
+                if arg.byte(start) == '=' { start += 1u64 }
                 value = arg[start..].clone()
                 attached = true
             }

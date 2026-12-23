@@ -113,17 +113,22 @@ pub fn apply_input_path(mut s: State, move path: str) needs { std.sys.Fs } {
     detect_input(mut s)
 }
 
-/// Sets the input path from typing. Improvement over the original (which only
-/// detects on Browse): a typed path whose extension names a known format
-/// detects immediately, string-only, with no file access. Paths without a
-/// known extension keep the original behaviour until Browse is used.
+/// Sets the input path from typing. A typed path whose extension names a known
+/// format detects immediately, string-only, with no file access. Clearing the
+/// path or typing an unrecognized extension clears stale detection state.
 pub fn apply_typed_input(mut s: State, move path: str) {
     s.input_path = path.clone()
     if file_converter.path_extension(path) is .Some(ext) {
         if file_converter.format_from_extension(ext) is .Some(fmt) {
             apply_detected(mut s, fmt)
+            return
         }
     }
+    s.detected_format = .None
+    s.valid_outputs.clear()
+    s.selected_output = .None
+    s.format_open = false
+    s.status = ""
 }
 
 /// Replaces the output path's extension with the selected format's, as the
@@ -198,6 +203,7 @@ pub fn begin_conversion(mut s: State) -> bool {
         return false
     }
     s.job = .Some(move job)
+    s.format_open = false
     s.converting = true
     s.status = "Converting..."
     true
@@ -275,7 +281,7 @@ pub fn job_loop(ch: std.sync.Channel<ConvertJob>, move slot: std.sync.Shared<std
 pub fn status_color(s: State) -> ui.Color {
     if s.converting {
         ui.Color.srgb(100u8, 160u8, 255u8, 1.0)
-    } else if s.status.starts_with("Error") {
+    } else if s.status.starts_with("Error") || s.status.starts_with("Could not detect") {
         ui.Color.srgb(220u8, 80u8, 80u8, 1.0)
     } else {
         ui.Color.srgb(60u8, 180u8, 80u8, 1.0)
@@ -328,19 +334,27 @@ pub fn draw_state(s: State, mut v: ui.View<Msg>) {
                 v.field("output_field", "Select output path...", s.output_path, ui.FieldSpec { w: .Fixed(420.0) }, |move val| Msg.OutputChanged { value: move val })
                 v.button("browse_output", "Save As...", .BrowseOutput)
             }
-            if !s.valid_outputs.is_empty() {
-                v.row("format_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    v.text("format_label", "Output format:", label_st)
-                    v.col("format_box", ui.Box { w: .Fixed(220.0) }) { mut v =>
-                        ui.kit.select(mut v, "format_select", "", format_labels(s), selected_index(s), s.format_open, .Dark, .ToggleFormatMenu, |i| Msg.PickFormat { index: i })
+            if s.detected_format is .Some(fmt) {
+                if s.valid_outputs.is_empty() {
+                    v.text("format_empty", "No supported output formats for ${fmt.label()}", label_st)
+                } else {
+                    v.row("format_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("format_label", "Output format:", label_st)
+                        v.col("format_box", ui.Box { w: .Fixed(220.0) }) { mut v =>
+                            ui.kit.select(mut v, "format_select", "", format_labels(s), selected_index(s), s.format_open, .Dark, .ToggleFormatMenu, |i| Msg.PickFormat { index: i })
+                        }
                     }
                 }
             }
             if s.detected_format is .Some(fmt) {
                 match fmt.category() {
-                    .Image => v.row("options_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                        v.text("quality_label", "Quality: ${s.quality}", label_st)
-                        ui.kit.slider(mut v, "quality_slider", "JPEG quality", s.quality.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: 220.0 }, .Dark, |val| Msg.QualityChanged { value: val })
+                    .Image => if s.selected_output is .Some(.Jpeg) {
+                        v.row("options_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("quality_label", "Quality: ${s.quality}", label_st)
+                            ui.kit.slider(mut v, "quality_slider", "JPEG quality", s.quality.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: 220.0 }, .Dark, |val| Msg.QualityChanged { value: val })
+                        }
+                    } else {
+                        v.text("options_row", "Lossless / format default options", label_st)
                     }
                     .Video => v.row("options_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                         v.text("crf_label", "CRF: ${s.crf}", label_st)
@@ -396,7 +410,7 @@ fn clamp_u64(value: f32, max: u64) -> u64 {
 pub fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host } {
     match move msg {
         .InputChanged { value } => apply_typed_input(mut s, value)
-        .OutputChanged { value } => s.output_path = move value
+        .OutputChanged { value } => apply_output_path(mut s, move value)
         .BrowseInput => {
             let exts: Vec<str> = []
             for ext in INPUT_EXTENSIONS {

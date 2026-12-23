@@ -61,7 +61,7 @@ Converting a format to itself is refused, including WAV → WAV, as in the origi
 - OGG: Opus, Speex and chained Ogg FLAC are refused.
 - A damaged or truncated FLAC file is refused; the Rust version wrote what it could decode.
 - Decoding long audio needs a lot of memory, up to a few GB at the sample limit.
-- An existing output file is overwritten in place, so a failed write can leave it partial.
+- Regular output files are written atomically via a temporary file in the same directory so a failed write does not leave a partial file.
 
 ## Layout
 

@@ -293,6 +293,22 @@ pub fn csv_to_json(
         }
     }
 
+    // Precompute the deduplicated, lexicographically sorted column order once
+    // instead of rebuilding a Map and sorting keys for every CSV record.
+    let col_order: Vec<(str, u64)> = []
+    let header_seen: Map<str, u64> = Map.new()
+    for i in 0..headers.len() {
+        let key = headers[i]
+        if header_seen.lookup(key) is .Some(idx) {
+            col_order[idx] = (key.clone(), i)
+        } else {
+            let idx = col_order.len()
+            header_seen.insert(key.clone(), idx)
+            col_order.push((key.clone(), i))
+        }
+    }
+    std.slice.sort_by(mut col_order, |a, b| std.text.cmp(a.0, b.0))
+
     // Stream each record straight into the pretty-JSON output buffer instead of
     // retaining every record: memory stays input + output (both capped) rather
     // than scaling with the number of parsed Json trees.
@@ -311,21 +327,6 @@ pub fn csv_to_json(
         } catch {
             CsvErr { message } => fail file_converter.convert_error("Failed to read CSV record: ${message}")
         }
-        let entries: Vec<(str, Json)> = []
-        let seen: Map<str, u64> = Map.new()
-        for i in 0..got {
-            let field = csv_field_str(buf, ends, i)
-            let value = csv_parse_field_value(field)
-            let key = headers[i]
-            if seen.lookup(key) is .Some(idx) {
-                entries[idx] = (key.clone(), value)
-            } else {
-                let idx = entries.len()
-                seen.insert(key.clone(), idx)
-                entries.push((key.clone(), value))
-            }
-        }
-        std.slice.sort_by(mut entries, |a, b| std.text.cmp(a.0, b.0))
         if out.len() > MAX_OUTPUT_BYTES {
             fail file_converter.convert_error("Output is too large")
         }
@@ -335,7 +336,21 @@ pub fn csv_to_json(
             out.push_str(",\n")
         }
         out.push_str("  ")
-        json_write_pretty(mut out, .Obj(entries), 1u64)?
+        if col_order.is_empty() {
+            out.push_str("{}")
+        } else {
+            out.push_str("{\n")
+            for ci in 0..col_order.len() {
+                if ci > 0 { out.push_str(",\n") }
+                out.push_str("    ")
+                json_write_string(mut out, col_order[ci].0)
+                out.push_str(": ")
+                let field = csv_field_str(buf, ends, col_order[ci].1)
+                let value = csv_parse_field_value(field)
+                json_write_pretty(mut out, value, 2u64)?
+            }
+            out.push_str("\n  }")
+        }
         count += 1
     }
 

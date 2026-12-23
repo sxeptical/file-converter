@@ -25,7 +25,7 @@ priv fn Bits.put(mut b: Bits, code: u32, width: u32) {
         b.out.push(255u8)
         b.out.push_bytes(b.sub[0..255u64])
         let rem = b.len - 255u64
-        if rem > 0u64 { b.sub[0] = b.sub[255] }
+        for k in 0..rem { b.sub[k] = b.sub[255u64 + k] }
         b.len = rem
     }
 }
