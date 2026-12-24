@@ -102,7 +102,7 @@ test "ID3v2 skipping and leading garbage" {
 
 test "scalefactor and band tables are consistent" {
     assert SFACT[0] == 2.0 && SFACT[3] == 1.0 && (SFACT[63] - 0.00000095367431640625).abs() < 1.0e-24
-    for t in 0u64..6 {
+    for t in 0u64..7 {
         let sl: u64 = 0
         let ss: u64 = 0
         for b in 0u64..22 { sl += SFB_LONG[t * 22 + b].to_u64() }
@@ -138,59 +138,71 @@ test "huffman tree decode from spec table 1" {
     assert s3 != 0
 }
 
+/// The 16-bit PCM samples of a WAV written by the converter (its header is 44 bytes for
+/// one or two channels), as signed integers.
+priv fn mp3_test_pcm(wav: [u8], count: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for i in 0u64..count {
+        out.push(std.bytes.load_i16_le(wav, 44u64 + i * 2u64).to_i32())
+    }
+    out
+}
+
 test "layer I stereo decodes per spec" {
     let frame = synth_layer1_stereo()
-    let audio = decode_mp3(frame)?
-    assert audio.rate == 44100 && audio.channels == 2
-    assert audio.samples.len() == 768
-    let peak: f32 = 0.0
-    for v in audio.samples { if v.abs() > peak { peak = v.abs() } }
-    assert peak > 0.5
+    let (wav, _) = file_converter.audio.decode_to_wav(frame, .Mp3)?
+    assert std.bytes.load_u32_le(wav, 24u64) == 44100u32 && std.bytes.load_u16_le(wav, 22u64) == 2u16
+    assert wav.len() == 44 + 768 * 2
+    let pcm = mp3_test_pcm(wav.view_of(), 768u64)
+    let peak: i32 = 0
+    for v in pcm { if v.abs() > peak { peak = v.abs() } }
+    // A peak above half of full scale.
+    assert peak > 16384
     // right channel carries no allocation and must stay silent
     let idx: u64 = 0
     while idx < 384 {
-        assert audio.samples[idx * 2 + 1].abs() < 1.0e-9
+        assert pcm[idx * 2 + 1] == 0
         idx += 1
     }
 }
 
 test "layer I silence and MPEG-2.5 8 kHz error" {
     let frame = synth_layer1_mono_silence()
-    let audio = decode_mp3(frame)?
-    assert audio.channels == 1 && audio.samples.len() == 384
-    for v in audio.samples { assert v.abs() < 1.0e-9 }
-    // MPEG-2.5 8 kHz has no table in the ISO specs and must fail clearly.
+    let (wav, _) = file_converter.audio.decode_to_wav(frame, .Mp3)?
+    assert std.bytes.load_u16_le(wav, 22u64) == 1u16 && wav.len() == 44 + 384 * 2
+    let pcm = mp3_test_pcm(wav.view_of(), 384u64)
+    for v in pcm { assert v == 0 }
+    // MPEG-2.5 8 kHz, Layer III, 16 kbps, mono: one 576-sample frame of silent side info.
     let f8: [u8; 144] = [0; 144]
     f8[0] = 0xff
     f8[1] = 0xe3
     f8[2] = 0x28
     f8[3] = 0xc0
-    let ok = try {
-        let _ = decode_mp3(f8)?
-        true
-    } catch {
-        file_converter.ConvertError { .. } => false
-    }
-    assert !ok
+    let (wav8, _) = file_converter.audio.decode_to_wav(f8, .Mp3)?
+    assert std.bytes.load_u16_le(wav8, 22u64) == 1u16
+    assert std.bytes.load_u32_le(wav8, 24u64) == 8000u32
+    assert wav8.len() == 44 + 576 * 2
+    let pcm8 = mp3_test_pcm(wav8.view_of(), 576u64)
+    for v in pcm8 { assert v == 0 }
 }
 
 test "empty, garbage and truncated input fail without trapping" {
     let bad1 = try {
-        let _ = decode_mp3(b"")?
+        let _ = file_converter.audio.decode_to_wav(b"", .Mp3)?
         true
     } catch {
         file_converter.ConvertError { .. } => false
     }
     assert !bad1
     let bad2 = try {
-        let _ = decode_mp3(b"ID3\x03\x00\x00\x00\x00\x00\x0ahello12345world")?
+        let _ = file_converter.audio.decode_to_wav(b"ID3\x03\x00\x00\x00\x00\x00\x0ahello12345world", .Mp3)?
         true
     } catch {
         file_converter.ConvertError { .. } => false
     }
     assert !bad2
     let bad3 = try {
-        let _ = decode_mp3(b"\xff\xfb\x90\x64\x00\x00\x00")?
+        let _ = file_converter.audio.decode_to_wav(b"\xff\xfb\x90\x64\x00\x00\x00", .Mp3)?
         true
     } catch {
         file_converter.ConvertError { .. } => false

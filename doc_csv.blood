@@ -442,11 +442,11 @@ pub fn csv_to_tsv(
 fn json_type_name(j: Json) -> str {
     match j {
         .Null => "null",
-        .Bool(_) => "boolean",
-        .Str(_) => "string",
-        .Num(_) => "number",
-        .Arr(_) => "sequence",
-        .Obj(_) => "map",
+        .Bool(_) => "a boolean",
+        .Str(_) => "a string",
+        .Num(_) => "a number",
+        .Arr(_) => "an array",
+        .Obj(_) => "an object",
     }
 }
 
@@ -463,7 +463,7 @@ pub fn json_to_csv(
     }
     let records: Vec<Json> = match root {
         .Arr(xs) => xs,
-        _ => fail file_converter.convert_error("Failed to parse JSON (expected array of objects): invalid type: ${json_type_name(root)}, expected a sequence at line 1 column 0"),
+        _ => fail file_converter.convert_error("Failed to parse JSON (expected array of objects): the top-level value is ${json_type_name(root)}, not an array"),
     }
     if records.len() == 0 {
         fail file_converter.convert_error("JSON array is empty")

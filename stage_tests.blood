@@ -1,0 +1,114 @@
+namespace file_converter
+
+fn text_of(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "<unreadable>"
+    }
+}
+
+fn entries(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(dir)?.len()
+}
+
+fn attempt(input: str, output: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    try {
+        convert(input, output, .Csv, .Json, ConvertOptions {})?
+        ""
+    } catch {
+        ConvertError { message } => message
+    }
+}
+
+test "staging names are hidden from messages" {
+    assert unstaged("a /x/.fc-tmp.12.34~out.wav b") == "a /x/out.wav b"
+    assert unstaged(".fc-tmp.1.2~o.pdf") == "o.pdf"
+    assert unstaged("/x/.fc-tmp.note") == "/x/.fc-tmp.note"
+}
+
+test "a failed conversion leaves the output and directory as they were" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bad = tmp.join("bad.csv")?
+        let out = tmp.join("out.json")?
+        std.sys.write_text(bad, "a,b\n1\n")?
+        std.sys.write_text(out, "keep me")?
+        assert attempt(bad, out).starts_with("Failed to read CSV record")
+        assert text_of(out) == "keep me"
+        assert entries(tmp.path())? == 2
+    }
+}
+
+test "success replaces the output, including when it is the input" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = tmp.join("data.csv")?
+        std.sys.write_text(data, "a\n1\n")?
+        assert attempt(data, data) == ""
+        assert text_of(data).contains("\"a\": 1")
+        assert entries(tmp.path())? == 1
+    }
+}
+
+fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "permissions and links are kept, and a read-only output is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = tmp.join("data.csv")?
+        let real = tmp.join("real.json")?
+        let link = tmp.join("link.json")?
+        std.sys.write_text(data, "a\n1\n")?
+        std.sys.write_text(real, "old")?
+        set_mode(real, 0o600)?
+        std.sys.Fs.symlink("real.json", link)?
+        assert attempt(data, link) == ""
+        assert std.sys.Fs.read_link(link)? == "real.json"
+        assert text_of(real).contains("\"a\": 1")
+        assert (std.sys.Fs.stat(real)?.mode & 0o777) == 0o600
+        set_mode(real, 0o400)?
+        std.sys.write_text(data, "a\n2\n")?
+        assert attempt(data, real).starts_with("Failed to write output file")
+        assert text_of(real).contains("\"a\": 1")
+    }
+}
+
+test "a failed conversion through a link leaves its target alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bad = tmp.join("bad.csv")?
+        let real = tmp.join("real.json")?
+        let link = tmp.join("link.json")?
+        std.sys.write_text(bad, "a,b\n1\n")?
+        std.sys.write_text(real, "precious")?
+        std.sys.Fs.symlink("real.json", link)?
+        assert attempt(bad, link).starts_with("Failed to read CSV record")
+        assert text_of(real) == "precious"
+        assert std.sys.Fs.read_link(link)? == "real.json"
+        assert entries(tmp.path())? == 3
+        assert file_converter.video.is_same_file(real, link)
+    }
+}
+
+test "the staging name ends like the requested name, not the link target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let link = tmp.join("out.mkv")?
+        std.sys.Fs.symlink("noext", link)?
+        let staged = file_converter.stage_output(link)?
+        assert staged.path.ends_with("~out.mkv")
+        assert staged.target.ends_with("/noext")
+        discard_output(staged)
+        assert entries(tmp.path())? == 1
+    }
+}

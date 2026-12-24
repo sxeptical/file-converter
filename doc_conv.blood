@@ -9,22 +9,24 @@ pub fn convert_document(
     from: file_converter.Format,
     to: file_converter.Format,
     verbose: bool,
-) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     if verbose {
         file_converter.note(true, "Converting ${from.label()} → ${to.label()}: ${input} → ${output}")
     }
+    let warnings: Vec<str> = []
     match (from, to) {
         (.Markdown, .Html) => md_to_html(input, output, verbose)?,
-        (.Markdown, .Pdf) => md_to_pdf(input, output, verbose)?,
-        (.Html, .Pdf) => html_to_pdf(input, output, verbose)?,
+        (.Markdown, .Pdf) => { warnings = md_to_pdf(input, output, verbose)? }
+        (.Html, .Pdf) => { warnings = html_to_pdf(input, output, verbose)? }
         (.Html, .Text) => html_to_text(input, output, verbose)?,
         (.Text, .Html) => text_to_html(input, output, verbose)?,
-        (.Text, .Pdf) => text_to_pdf(input, output, verbose)?,
+        (.Text, .Pdf) => { warnings = text_to_pdf(input, output, verbose)? }
         (.Csv, .Json) => file_converter.doc.csv_to_json(input, output, verbose)?,
         (.Csv, .Tsv) => file_converter.doc.csv_to_tsv(input, output, verbose)?,
         (.Json, .Csv) => file_converter.doc.json_to_csv(input, output, verbose)?,
         _ => fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}"),
     }
+    warnings
 }
 
 // ---------------------------------------------------------------------------
@@ -357,22 +359,25 @@ fn html_to_text(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.
 // Markdown / HTML / text to PDF
 // ---------------------------------------------------------------------------
 
-fn write_plain_pdf(output: str, text: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+/// Writes plain text as PDF pages; answers the warnings of the PDF writer.
+fn write_plain_pdf(output: str, text: str, verbose: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let lines = doc_lines(text)
     file_converter.doc.pdf_write(output, text, lines, verbose)?
 }
 
-fn text_to_pdf(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn text_to_pdf(input: str, output: str, verbose: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let text = doc_read_utf8(input, "text")?
-    write_plain_pdf(output, text, verbose)?
+    let warnings = write_plain_pdf(output, text, verbose)?
     file_converter.note(verbose, "Converted text to PDF")
+    warnings
 }
 
-fn html_to_pdf(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn html_to_pdf(input: str, output: str, verbose: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let html = doc_read_utf8(input, "HTML")?
     let plain_text = strip_html_tags(html)
-    write_plain_pdf(output, plain_text, verbose)?
+    let warnings = write_plain_pdf(output, plain_text, verbose)?
     file_converter.note(verbose, "Converted HTML to PDF")
+    warnings
 }
 
 fn md_to_html(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
@@ -384,10 +389,11 @@ fn md_to_html(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sy
     file_converter.note(verbose, "Converted ${md_content.len()} chars of Markdown to HTML")
 }
 
-fn md_to_pdf(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn md_to_pdf(input: str, output: str, verbose: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let md_content = doc_read_utf8(input, "Markdown")?
     let html_output = render_markdown(md_content)?
     let plain_text = strip_html_tags(html_output)
-    write_plain_pdf(output, plain_text, verbose)?
+    let warnings = write_plain_pdf(output, plain_text, verbose)?
     file_converter.note(verbose, "Converted Markdown to PDF (via HTML)")
+    warnings
 }

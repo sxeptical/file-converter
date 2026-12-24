@@ -1,0 +1,524 @@
+namespace file_converter.doc
+
+// Embedded TrueType fonts for PDF text outside WinAnsi. A font is read from an installed file and
+// checked: every offset is bounds-checked, and the OS/2 fsType must allow embedding and subsetting.
+// A subset keeps the original glyph ids, so the text needs no renumbering; glyphs that are not used
+// are empty. Only TrueType outlines (glyf) are read. CFF fonts are skipped.
+
+/// Largest font file read for embedding (64 MiB). The system CJK faces are about 20 to 30 MiB.
+priv const MAX_FONT_BYTES: u64 = 67_108_864
+
+/// Installed fonts, tried in this order. A character is drawn with the first font that covers it.
+priv const FONT_CANDIDATES: [str; 4] = [
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Apple Symbols.ttf",
+]
+
+/// A usable font: the whole file, plus the table offsets that the layout and the subsetter read.
+pub struct PdfFont {
+    pub data: std.bytes.Bytes
+    pub name: str
+    pub upem: u64
+    pub num_glyphs: u64
+    pub num_hmetrics: u64
+    pub hmtx: u64
+    pub loca: u64
+    pub loca_long: bool
+    pub glyf: u64
+    pub glyf_len: u64
+    pub head: u64
+    pub hhea: u64
+    pub maxp: u64
+    pub cmap: u64
+    pub cmap_fmt: u64
+    pub used: Map<u64, u32>
+}
+
+// ---------------------------------------------------------------------------
+// Big-endian reads. Past the end they answer 0; every table range is checked before use.
+// ---------------------------------------------------------------------------
+
+priv fn be16(b: [u8], at: u64) -> u64 {
+    if at + 2 > b.len() { return 0 }
+    (b[at].to_u64() << 8) | b[at + 1].to_u64()
+}
+
+priv fn be32(b: [u8], at: u64) -> u64 {
+    if at + 4 > b.len() { return 0 }
+    (be16(b, at) << 16) | be16(b, at + 2)
+}
+
+priv fn tag_at(b: [u8], at: u64, tag: str) -> bool {
+    if at + 4 > b.len() { return false }
+    for k in 0..4 {
+        if b[at + k] != tag.byte(k) { return false }
+    }
+    true
+}
+
+/// Offset and length of table `tag` in the table directory at `dir`, or (0, 0) when it is absent
+/// or runs past the end of the file.
+priv fn table_of(b: [u8], dir: u64, tag: str) -> (u64, u64) {
+    let count = be16(b, dir + 4)
+    for i in 0..count {
+        let rec = dir + 12 + 16 * i
+        if tag_at(b, rec, tag) {
+            let off = be32(b, rec + 8)
+            let len = be32(b, rec + 12)
+            if off + len <= b.len() { return (off, len) }
+            return (0, 0)
+        }
+    }
+    (0, 0)
+}
+
+/// The cmap subtable to use, as (absolute offset, format), or (0, 0). A format 12 subtable is
+/// preferred (it covers characters past U+FFFF); then a format 4 one.
+priv fn cmap_select(b: [u8], cmap: u64, len: u64) -> (u64, u64) {
+    let count = be16(b, cmap + 2)
+    let best: u64 = 0
+    let off: u64 = 0
+    let fmt_out: u64 = 0
+    for i in 0..count {
+        let rec = cmap + 4 + 8 * i
+        if rec + 8 > cmap + len { break }
+        let pid = be16(b, rec)
+        let eid = be16(b, rec + 2)
+        let sub = cmap + be32(b, rec + 4)
+        if sub + 2 > cmap + len { continue }
+        let fmt = be16(b, sub)
+        let score: u64 = 0
+        if fmt == 4 && (pid == 0 || (pid == 3 && eid == 1)) { score = 2 }
+        if fmt == 12 && (pid == 0 || pid == 3) { score = 3 }
+        if fmt == 12 && pid == 3 && eid == 10 { score = 4 }
+        if score > best {
+            best = score
+            off = sub
+            fmt_out = fmt
+        }
+    }
+    (off, fmt_out)
+}
+
+/// Glyph of `cp` in the format 4 subtable at `t`, or 0.
+pub fn cmap4_glyph(b: [u8], t: u64, cp: u64) -> u64 {
+    if cp > 0xFFFF { return 0 }
+    let segx2 = be16(b, t + 6)
+    let seg = segx2 / 2
+    let ends = t + 14
+    let starts = ends + segx2 + 2
+    let deltas = starts + segx2
+    let ranges = deltas + segx2
+    let lo: u64 = 0
+    let hi: u64 = seg
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be16(b, ends + 2 * mid) < cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= seg { return 0 }
+    let start = be16(b, starts + 2 * lo)
+    if cp < start { return 0 }
+    let delta = be16(b, deltas + 2 * lo)
+    let range = be16(b, ranges + 2 * lo)
+    if range == 0 { return (cp + delta) & 0xFFFF }
+    let g = be16(b, ranges + 2 * lo + range + 2 * (cp - start))
+    if g == 0 { return 0 }
+    (g + delta) & 0xFFFF
+}
+
+/// Glyph of `cp` in the format 12 subtable at `t`, or 0.
+pub fn cmap12_glyph(b: [u8], t: u64, cp: u64) -> u64 {
+    let groups = be32(b, t + 12)
+    let lo: u64 = 0
+    let hi: u64 = groups
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if be32(b, t + 16 + 12 * mid + 4) < cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= groups { return 0 }
+    let g = t + 16 + 12 * lo
+    let start = be32(b, g)
+    if cp < start { return 0 }
+    be32(b, g + 8) + (cp - start)
+}
+
+/// Advance width of `gid` in font units.
+priv fn advance_of(b: [u8], f: PdfFont, gid: u64) -> u64 {
+    let i = if gid < f.num_hmetrics { gid } else { f.num_hmetrics - 1 }
+    be16(b, f.hmtx + 4 * i)
+}
+
+/// Absolute offset and length of glyph `gid` in the font file; length 0 when the glyph is empty
+/// or out of range.
+priv fn glyph_range(b: [u8], f: PdfFont, gid: u64) -> (u64, u64) {
+    if gid >= f.num_glyphs { return (0, 0) }
+    let s: u64 = 0
+    let e: u64 = 0
+    if f.loca_long {
+        s = be32(b, f.loca + 4 * gid)
+        e = be32(b, f.loca + 4 * gid + 4)
+    } else {
+        s = 2 * be16(b, f.loca + 2 * gid)
+        e = 2 * be16(b, f.loca + 2 * gid + 2)
+    }
+    if e <= s || e > f.glyf_len { return (0, 0) }
+    (f.glyf + s, e - s)
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+// ---------------------------------------------------------------------------
+
+/// Whether an OS/2 `fsType` allows embedding and subsetting: restricted license (0x0002), no
+/// subsetting (0x0100) and bitmap-only embedding (0x0200) all refuse.
+pub fn pdf_font_fs_ok(fs_type: u64) -> bool {
+    (fs_type & 0x0302) == 0
+}
+
+/// Reads `path` as a TrueType face (the first face of a collection) and checks it. Answers `.None`
+/// when the file is missing, is not TrueType outlines, is malformed, or its fsType refuses embedding.
+priv fn load_one(path: str, name: str) -> Option<PdfFont> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_regular_bounded(path, MAX_FONT_BYTES)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    let b = data.view_of()
+    let n = b.len()
+    if n < 12 { return .None }
+    let dir: u64 = 0
+    if tag_at(b, 0, "ttcf") { dir = be32(b, 12) }
+    if dir + 12 > n { return .None }
+    let ver = be32(b, dir)
+    if ver != 0x00010000 && ver != 0x74727565 { return .None }
+    let (head, head_len) = table_of(b, dir, "head")
+    let (maxp, maxp_len) = table_of(b, dir, "maxp")
+    let (hhea, hhea_len) = table_of(b, dir, "hhea")
+    let (hmtx, hmtx_len) = table_of(b, dir, "hmtx")
+    let (loca, loca_len) = table_of(b, dir, "loca")
+    let (glyf, glyf_len) = table_of(b, dir, "glyf")
+    let (cmap, cmap_len) = table_of(b, dir, "cmap")
+    let (os2, os2_len) = table_of(b, dir, "OS/2")
+    if head_len < 54 || maxp_len < 32 || hhea_len < 36 || hmtx_len == 0 || glyf_len == 0 || cmap_len == 0 {
+        return .None
+    }
+    if os2_len < 10 || !pdf_font_fs_ok(be16(b, os2 + 8)) { return .None }
+    let upem = be16(b, head + 18)
+    let loc_fmt = be16(b, head + 50)
+    let num_glyphs = be16(b, maxp + 4)
+    let num_hmetrics = be16(b, hhea + 34)
+    if upem == 0 || upem > 16384 || loc_fmt > 1 || num_glyphs == 0 { return .None }
+    if num_hmetrics == 0 || num_hmetrics > num_glyphs { return .None }
+    let loc_entry: u64 = if loc_fmt == 1 { 4 } else { 2 }
+    if loca_len < (num_glyphs + 1) * loc_entry { return .None }
+    if hmtx_len < 4 * num_hmetrics { return .None }
+    // Offsets must rise and stay inside `glyf`, which bounds the work of subsetting.
+    let prev: u64 = 0
+    for g in 0..num_glyphs + 1 {
+        let off: u64 = if loc_fmt == 1 { be32(b, loca + 4 * g) } else { 2 * be16(b, loca + 2 * g) }
+        if off < prev || off > glyf_len { return .None }
+        prev = off
+    }
+    let (sub, fmt) = cmap_select(b, cmap, cmap_len)
+    if sub == 0 { return .None }
+    .Some(PdfFont {
+        data: data,
+        name: name.clone(),
+        upem: upem,
+        num_glyphs: num_glyphs,
+        num_hmetrics: num_hmetrics,
+        hmtx: hmtx,
+        loca: loca,
+        loca_long: loc_fmt == 1,
+        glyf: glyf,
+        glyf_len: glyf_len,
+        head: head,
+        hhea: hhea,
+        maxp: maxp,
+        cmap: sub,
+        cmap_fmt: fmt,
+        used: Map.new(),
+    })
+}
+
+/// Appends every usable font of `FONT_CANDIDATES` to `fonts`, in order. Missing or unusable files
+/// are skipped.
+pub fn pdf_font_load_all(mut fonts: Vec<PdfFont>) needs { std.sys.Fs } {
+    for i in 0..FONT_CANDIDATES.len() {
+        let name = "FCFont${fonts.len() + 1}"
+        if load_one(FONT_CANDIDATES[i], name) is .Some(f) {
+            fonts.push(f)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Use in text
+// ---------------------------------------------------------------------------
+
+/// The glyph id that draws `cp`, or 0 when the font has none.
+pub fn pdf_font_glyph(f: PdfFont, cp: u32) -> u64 {
+    let b = f.data.view_of()
+    let g = if f.cmap_fmt == 12 { cmap12_glyph(b, f.cmap, cp.to_u64()) } else { cmap4_glyph(b, f.cmap, cp.to_u64()) }
+    if g == 0 || g >= f.num_glyphs { return 0 }
+    g
+}
+
+/// Advance width of `gid` in thousandths of an em (the PDF `/W` unit).
+pub fn pdf_font_width(f: PdfFont, gid: u64) -> u64 {
+    let b = f.data.view_of()
+    advance_of(b, f, gid) * 1000 / f.upem
+}
+
+/// Records that `gid` draws text, whose first character is `cp`.
+pub fn pdf_font_use(mut f: PdfFont, gid: u64, cp: u32) {
+    if !f.used.contains(gid) {
+        let _ = f.used.insert(gid, cp)
+    }
+}
+
+/// Writes `v` as four uppercase hex digits.
+pub fn pdf_font_hex4(mut out: std.bytes.Bytes, v: u64) {
+    for k in 0..4 {
+        let sh = (3 - k) * 4
+        out.push_byte(std.enc.hex_digit_upper((v >> sh) & 15))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subset
+// ---------------------------------------------------------------------------
+
+priv fn subset_add(mut kept: Map<u64, bool>, mut order: Vec<u64>, gid: u64, num_glyphs: u64) {
+    if gid < num_glyphs && !kept.contains(gid) {
+        let _ = kept.insert(gid, true)
+        order.push(gid)
+    }
+}
+
+/// The glyphs a subset keeps, in discovery order: `.notdef`, the used glyphs, and the components
+/// of composite glyphs, followed recursively. Each glyph is visited once, so cycles end.
+priv fn subset_glyphs(b: [u8], f: PdfFont) -> Vec<u64> {
+    let kept: Map<u64, bool> = Map.new()
+    let order: Vec<u64> = []
+    let n = f.num_glyphs
+    subset_add(mut kept, mut order, 0, n)
+    let used = f.used.keys_view()
+    for i in 0..used.len() {
+        subset_add(mut kept, mut order, used[i], n)
+    }
+    let k: u64 = 0
+    while k < order.len() {
+        let g = order[k]
+        let (s, len) = glyph_range(b, f, g)
+        if len >= 10 && be16(b, s) >= 0x8000 {
+            let p = s + 10
+            let end = s + len
+            let more = true
+            while more && p + 4 <= end {
+                let flags = be16(b, p)
+                subset_add(mut kept, mut order, be16(b, p + 2), n)
+                p += 4
+                if (flags & 0x0001) != 0 { p += 4 } else { p += 2 }
+                if (flags & 0x0008) != 0 { p += 2 }
+                if (flags & 0x0040) != 0 { p += 4 }
+                if (flags & 0x0080) != 0 { p += 8 }
+                if (flags & 0x0020) == 0 { more = false }
+            }
+        }
+        k += 1
+    }
+    order
+}
+
+priv fn put16(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(((v >> 8) & 255).to_u8())
+    out.push_byte((v & 255).to_u8())
+}
+
+priv fn put32(mut out: std.bytes.Bytes, v: u64) {
+    put16(mut out, (v >> 16) & 0xFFFF)
+    put16(mut out, v & 0xFFFF)
+}
+
+priv fn pad4(v: u64) -> u64 {
+    (v + 3) / 4 * 4
+}
+
+/// Sum of the big-endian u32 words of `d`, zero-padded, modulo 2^32 (the sfnt table checksum).
+priv fn sum_be32(d: [u8]) -> u64 {
+    let s: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let w: u64 = 0
+        for k in 0..4 {
+            let v: u64 = if i + k < d.len() { d[i + k].to_u64() } else { 0 }
+            w = (w << 8) | v
+        }
+        s = (s + w) & 0xFFFFFFFF
+        i += 4
+    }
+    s
+}
+
+priv fn put_record(mut out: std.bytes.Bytes, tag: str, d: [u8], at: u64) {
+    for k in 0..4 {
+        out.push_byte(tag.byte(k))
+    }
+    put32(mut out, sum_be32(d))
+    put32(mut out, at)
+    put32(mut out, d.len())
+}
+
+priv fn put_data(mut out: std.bytes.Bytes, d: [u8]) {
+    out.push_bytes(d)
+    while out.len() % 4 != 0 {
+        out.push_byte(0u8)
+    }
+}
+
+/// The subset of `f` as a TrueType font program with `glyf`, `head`, `hhea`, `hmtx`, `loca` and
+/// `maxp`. Glyph ids are the original ones, so the PDF's CIDs are glyph ids (CIDToGIDMap Identity).
+pub fn pdf_font_subset(f: PdfFont) -> std.bytes.Bytes {
+    let b = f.data.view_of()
+    let order = subset_glyphs(b, f)
+    let max_gid: u64 = 0
+    for i in 0..order.len() {
+        if order[i] > max_gid { max_gid = order[i] }
+    }
+    let n = max_gid + 1
+    let kept: Map<u64, bool> = Map.new()
+    for i in 0..order.len() {
+        let _ = kept.insert(order[i], true)
+    }
+    let glyf = std.bytes.Bytes.new()
+    let loca = std.bytes.Bytes.new()
+    let hmtx = std.bytes.Bytes.new()
+    for gid in 0..n {
+        put32(mut loca, glyf.len())
+        if kept.contains(gid) {
+            let (s, len) = glyph_range(b, f, gid)
+            for k in 0..len {
+                glyf.push_byte(b[s + k])
+            }
+            while glyf.len() % 4 != 0 {
+                glyf.push_byte(0u8)
+            }
+            put16(mut hmtx, advance_of(b, f, gid))
+        } else {
+            put16(mut hmtx, 0)
+        }
+        put16(mut hmtx, 0)
+    }
+    put32(mut loca, glyf.len())
+
+    // head: indexToLocFormat = 1 (long offsets), checkSumAdjustment = 0.
+    let head = std.bytes.Bytes.new()
+    for i in 0..54 {
+        if i == 8 || i == 9 || i == 10 || i == 11 || i == 50 {
+            head.push_byte(0u8)
+        } else if i == 51 {
+            head.push_byte(1u8)
+        } else {
+            head.push_byte(b[f.head + i])
+        }
+    }
+    // hhea: numberOfHMetrics = n.
+    let hhea = std.bytes.Bytes.new()
+    for i in 0..36 {
+        if i == 34 {
+            hhea.push_byte(((n >> 8) & 255).to_u8())
+        } else if i == 35 {
+            hhea.push_byte((n & 255).to_u8())
+        } else {
+            hhea.push_byte(b[f.hhea + i])
+        }
+    }
+    // The source `maxp` with numGlyphs = n; its other fields are upper bounds and stay true.
+    let maxp = std.bytes.Bytes.new()
+    for i in 0u64..32u64 {
+        if i == 4 {
+            put16(mut maxp, n)
+        } else if i != 5 {
+            maxp.push_byte(if f.maxp + i < b.len() { b[f.maxp + i] } else { 0u8 })
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    put32(mut out, 0x00010000)
+    put16(mut out, 6)
+    put16(mut out, 64)
+    put16(mut out, 2)
+    put16(mut out, 32)
+    let at: u64 = 12 + 16 * 6
+    put_record(mut out, "glyf", glyf.view_of(), at)
+    at += pad4(glyf.len())
+    put_record(mut out, "head", head.view_of(), at)
+    at += pad4(54)
+    put_record(mut out, "hhea", hhea.view_of(), at)
+    at += pad4(36)
+    put_record(mut out, "hmtx", hmtx.view_of(), at)
+    at += pad4(hmtx.len())
+    put_record(mut out, "loca", loca.view_of(), at)
+    at += pad4(loca.len())
+    put_record(mut out, "maxp", maxp.view_of(), at)
+    put_data(mut out, glyf.view_of())
+    put_data(mut out, head.view_of())
+    put_data(mut out, hhea.view_of())
+    put_data(mut out, hmtx.view_of())
+    put_data(mut out, loca.view_of())
+    put_data(mut out, maxp.view_of())
+    out
+}
+
+/// Writes `cp` as UTF-16BE hex: one unit, or a surrogate pair past U+FFFF.
+priv fn push_utf16_hex(mut out: std.bytes.Bytes, cp: u32) {
+    if cp > 0x10FFFF {
+        pdf_font_hex4(mut out, 0xFFFD)
+    } else if cp < 0x10000 {
+        pdf_font_hex4(mut out, cp.to_u64())
+    } else {
+        let v = cp.to_u64() - 0x10000
+        pdf_font_hex4(mut out, 0xD800 + (v >> 10))
+        pdf_font_hex4(mut out, 0xDC00 + (v & 0x3FF))
+    }
+}
+
+/// The ToUnicode CMap of `f`: each used glyph id to the character it draws, in UTF-16BE. Blocks
+/// hold at most 100 entries, as PDF requires.
+pub fn pdf_font_tounicode(f: PdfFont) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n")
+    out.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    out.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n")
+    out.push_str("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let keys = f.used.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let stop = if i + 100 < keys.len() { i + 100 } else { keys.len() }
+        out.push_str("${stop - i} beginbfchar\n")
+        for j in i..stop {
+            let gid = keys[j]
+            if f.used.lookup(gid) is .Some(cp) {
+                out.push_byte('<')
+                pdf_font_hex4(mut out, gid)
+                out.push_str("> <")
+                push_utf16_hex(mut out, cp)
+                out.push_str(">\n")
+            }
+        }
+        out.push_str("endbfchar\n")
+        i = stop
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    out
+}
+
+/// The `/W` entries of `f`'s used glyphs: `gid [width]` in glyph order, widths in thousandths of an em.
+pub fn pdf_font_widths(f: PdfFont) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for gid in 0..f.num_glyphs {
+        if f.used.contains(gid) {
+            out.push_str("${gid} [${pdf_font_width(f, gid)}]\n")
+        }
+    }
+    out
+}

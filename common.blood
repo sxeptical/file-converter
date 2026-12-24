@@ -5,14 +5,6 @@ pub struct ConvertError {
     pub message: str
 }
 
-/// Decoded PCM audio. `samples` is interleaved, scaled like the original decoder's f32 output
-/// (signed N-bit integers divided by 2^(N-1); unsigned 8-bit as `(x - 128) / 128`).
-pub struct Audio {
-    pub samples: Vec<f32>
-    pub rate: u32
-    pub channels: u32
-}
-
 /// Largest input file any converter reads (256 MiB).
 pub const MAX_INPUT_BYTES: u64 = 268_435_456
 
@@ -37,107 +29,210 @@ pub fn read_input(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Con
     }
 }
 
-/// Removes `path` if it exists, returning whether removal succeeded.
-pub fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove(path)?
-        true
+/// Writes `bytes` to `path`, creating or truncating it. `convert` hands converters a
+/// staging path (see `stage_output`), so a failure here never damages the user's file.
+pub fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ConvertError } {
+    let fd = try {
+        std.sys.Fs.open(path, .Truncate)?
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${unstaged(path)}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${unstaged(path)}")
     }
 }
 
-/// Returns true when `path` should be written in place (symlinks and non-regular files),
-/// fails if `path` is an existing read-only regular file, and returns false otherwise so
-/// callers write atomically via a temporary file and rename.
-pub fn should_write_in_place(path: str) -> bool needs { std.sys.Fs } fails { ConvertError } {
-    let is_link = try {
-        let _ = std.sys.Fs.read_link(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
+/// Marks a staging file's name: `<dir>/.fc-tmp.<pid>.<n>~<name>`.
+const STAGE_MARK: str = ".fc-tmp."
+
+/// Where a conversion writes before its result replaces the output.
+pub struct Staged {
+    /// The path the converter writes.
+    pub path: str
+    /// The file that `path` replaces on success.
+    pub target: str
+    /// False when the output is a device or pipe and is written directly.
+    pub temporary: bool
+}
+
+/// `text` with every staging name turned back into the name the user asked for.
+pub fn unstaged(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = text.len()
+    let mark = STAGE_MARK.len()
+    let at: u64 = 0
+    let copied: u64 = 0
+    while at + mark <= n {
+        let matched = for k in 0..mark {
+            if text.byte(at + k) != STAGE_MARK.byte(k) { break false }
+        } else {
+            true
+        }
+        if !matched {
+            at += 1
+            continue
+        }
+        let end = at + mark
+        while end < n && (text.byte(end) == '.' || (text.byte(end) >= '0' && text.byte(end) <= '9')) {
+            end += 1
+        }
+        if end >= n || text.byte(end) != '~' {
+            at += 1
+            continue
+        }
+        out.push_str(text[copied..at])
+        at = end + 1
+        copied = at
     }
-    if is_link { return true }
-    let st_opt: Option<std.sys.Stat> = try {
+    out.push_str(text[copied..n])
+    out.to_str() ?? ""
+}
+
+/// `stat` of `path` itself: a symbolic link answers as a link, not as its target.
+fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
         .Some(std.sys.Fs.stat(path)?)
     } catch {
         std.sys.IoError { .. } => .None
     }
-    if st_opt is .Some(st) {
-        if st.kind != .File { return true }
-        if st.mode != 0u16 && (st.mode & 0o222u16) == 0u16 {
-            fail convert_error("Failed to write output file: ${path}")
-        }
-    }
-    false
 }
 
-/// Creates a new uniquely named temporary file in the same directory as `path`.
-pub fn open_atomic_temp(path: str) -> (std.os.Fd, str) needs { std.sys.Fs } fails { ConvertError } {
-    let dir = try {
-        std.path.parent(path)?
+fn link_target(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_link(path)?)
     } catch {
-        std.NotFound { .. } => "."
+        std.sys.IoError { .. } => .None
     }
-    if dir.is_empty() {
-        dir = "."
+}
+
+/// Whether `path` names something under `/dev`, however it is spelled.
+fn is_device_path(path: str) -> bool {
+    std.path.normalize(path).starts_with("/dev/")
+}
+
+/// The path `output` leads to once symbolic links are followed, existing or not. Stops at
+/// anything under `/dev`, whose links name open descriptors. `.None` for a link loop.
+fn follow_links(output: str) -> Option<str> needs { std.sys.Fs } {
+    let path = output.clone()
+    for _ in 0..40 {
+        if is_device_path(path) { return .Some(path.clone()) }
+        let next = link_target(path)
+        if next is .Some(to) {
+            if to.starts_with("/") {
+                path = to.clone()
+            } else {
+                let slash: u64 = 0
+                for i in 0..path.len() {
+                    if path.byte(i) == '/' { slash = i + 1 }
+                }
+                path = "${path[0..slash]}${to}"
+            }
+        } else {
+            return .Some(path.clone())
+        }
+    }
+    .None
+}
+
+/// Where the last component of `path` starts.
+fn leaf_start(path: str) -> u64 {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { start = i + 1 }
+    }
+    start
+}
+
+/// Prepares the output of a conversion. An existing file keeps its permissions, a
+/// symbolic link keeps pointing at the replaced file, a read-only file is refused, and
+/// a device or pipe is written directly.
+pub fn stage_output(output: str) -> Staged needs { std.sys.Fs, std.sys.Stdio } fails { ConvertError } {
+    let refused = "Failed to write output file: ${output}"
+    let followed = follow_links(output)
+    let target = ""
+    if followed is .Some(found) {
+        target = found.clone()
+    } else {
+        fail convert_error(refused)
+    }
+    let existing = stat_of(target)
+    let direct = is_device_path(target) || (existing is .Some(found) && found.kind != .File)
+    if direct {
+        return Staged { path: output.clone(), target: output.clone(), temporary: false }
+    }
+    let mode: Option<u32> = .None
+    if existing is .Some(st) {
+        // Opening for writing, without truncating, asks the system whether we may.
+        try {
+            let fd: std.os.Fd = std.sys.Fs.open(target, .WriteOnly)?
+            std.sys.Fs.close_quiet(move fd)
+        } catch {
+            std.sys.IoError { .. } => fail convert_error(refused)
+        }
+        mode = .Some(st.mode.to_u32() & 0o7777)
+    }
+    let dir: str = target[0..leaf_start(target)].clone()
+    // The staging name ends as the requested name does, not the link target's: ffmpeg
+    // picks the container from it.
+    let name: str = output[leaf_start(output)..].clone()
+    if name.len() > 180 {
+        name = ""
+        if path_extension(output) is .Some(ext) && ext.len() <= 16 {
+            name = "long.$ext"
+        }
     }
     let (pid, seed) = std.sys.Fs.temp_seed("file-convert")
     for attempt in 0u64..64u64 {
-        let tmp = std.path.join(dir, ".file-convert.${pid}.${seed.wrapping_add(attempt)}.tmp")
-        let opened = try std.sys.Fs.open(tmp, .CreateNew)
+        let path = "${dir}${STAGE_MARK}${pid}.${seed.wrapping_add(attempt)}~${name}"
+        let opened = try std.sys.Fs.open(path, .CreateNew)
         match move opened {
-            .Ok(fd) => return (move fd, tmp),
+            .Ok(fd) => {
+                if mode is .Some(bits) {
+                    // Never publish a result with wider permissions than it replaces.
+                    try {
+                        std.sys.set_file_mode(fd, bits)?
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Fs.close_quiet(move fd)
+                            discard_output(Staged { path: path.clone(), target: target.clone(), temporary: true })
+                            fail convert_error(refused)
+                        }
+                    }
+                }
+                std.sys.Fs.close_quiet(move fd)
+                return Staged { path, target, temporary: true }
+            }
             .Err(e) => {
-                if e.kind == .Exists { continue }
-                fail convert_error("Failed to write output file: ${path}")
+                if e.kind != .Exists { fail convert_error(refused) }
             }
         }
     }
-    fail convert_error("Failed to write output file: ${path}")
+    fail convert_error(refused)
 }
 
-/// Writes `bytes` to `path`. Regular and new files are written atomically via a
-/// temporary file in the same directory and renamed into place; symlinks and
-/// non-regular files are truncated in place.
-pub fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ConvertError } {
-    if should_write_in_place(path)? {
-        let fd = try {
-            std.sys.Fs.open(path, .Truncate)?
-        } catch {
-            std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${path}")
-        }
-        defer std.sys.Fs.close_quiet(move fd)
+/// Removes the staging file of a failed conversion.
+pub fn discard_output(staged: Staged) needs { std.sys.Fs, std.sys.Stdio } {
+    if staged.temporary {
         try {
-            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.remove(staged.path)?
         } catch {
-            std.sys.IoError { .. } => fail convert_error("Failed to write output file: ${path}")
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Warning: could not remove temporary file ${staged.path}: ${kind}")
         }
-        return
     }
-    let (fd, tmp) = open_atomic_temp(path)?
-    let write_ok = try {
-        std.sys.Fs.write_all(fd, bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    let close_ok = try {
-        std.sys.Fs.close(move fd)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !write_ok || !close_ok {
-        let _ = remove_quiet(tmp)
-        fail convert_error("Failed to write output file: ${path}")
-    }
+}
+
+/// Moves a finished conversion into place.
+pub fn commit_output(staged: Staged) needs { std.sys.Fs, std.sys.Stdio } fails { ConvertError } {
+    if !staged.temporary { return }
     try {
-        std.sys.Fs.rename(tmp, path)?
+        std.sys.Fs.rename(staged.path, staged.target)?
     } catch {
         std.sys.IoError { .. } => {
-            let _ = remove_quiet(tmp)
-            fail convert_error("Failed to write output file: ${path}")
+            discard_output(staged)
+            fail convert_error("Failed to write output file: ${staged.target}")
         }
     }
 }
@@ -145,6 +240,6 @@ pub fn write_output(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Convert
 /// Prints a progress line to stderr when `verbose` is set.
 pub fn note(verbose: bool, line: str) needs { std.sys.Stdio } {
     if verbose {
-        std.sys.Stdio.eprintln(line)
+        std.sys.Stdio.eprintln(unstaged(line))
     }
 }

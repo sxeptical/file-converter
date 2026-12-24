@@ -408,6 +408,47 @@ pub fn Decoder.decode_frame_into(mut d: Decoder, packet: [u8], mut pcm: Vec<u8>)
     FrameInfo { samples_per_channel: h.block, position }
 }
 
+/// One frame decoded in place from a native stream (file-converter addition).
+@derive(Copy)
+pub struct FrameAt {
+    /// Samples per channel in the frame.
+    pub samples_per_channel: u64
+    /// Index of the frame's first sample (per channel) in the stream.
+    pub first_sample: u64
+    /// Byte offset just past the frame's CRC-16. The next frame starts here.
+    pub end: u64
+}
+
+/// Decode the frame that starts at byte `at` of `data` into `pcm` (interleaved little-endian,
+/// as `decode_frame_into` produces). Unlike `decode_frame_into`, bytes after the frame are not
+/// rejected: the caller continues at `FrameAt.end`. Checks the frame header, its CRC-8 and its
+/// CRC-16, and its position against the declared total. (File-converter addition.)
+pub fn Decoder.decode_frame_at(mut d: Decoder, data: [u8], at: u64, mut pcm: Vec<u8>) -> FrameAt fails { Error } {
+    pcm.clear()
+    errdefer { pcm.clear() }
+    if at >= data.len() { fail .Truncated }
+    let packet = data[at..]
+    if packet.len() > std.u64.MAX / 8 { fail .Malformed }
+    let bits = Bits { pos: 0 }
+    let h = read_header(mut bits, packet, d.info)?
+    let sample_numbered = h.variable || d.info.min_block != d.info.max_block
+    // Fixed-block numbers fit in 31 bits and max_block fits in 16 bits, so start <= 2^47.
+    let start_sample = if sample_numbered { h.number } else { h.number * d.info.max_block }
+    if d.info.total != 0 {
+        if start_sample > d.info.total || h.block > d.info.total - start_sample {
+            fail .Malformed
+        }
+        if h.block < d.info.min_block && start_sample + h.block != d.info.total {
+            fail .Malformed
+        }
+    }
+    decode_frame_payload(mut bits, packet, 0, d.info, h, mut d.scratch)?
+    let size = h.block * d.stride
+    pcm.resize_u8(size, 0)
+    interleave(mut pcm.slice_mut(0, size), d.info.format, h, d.scratch)?
+    FrameAt { samples_per_channel: h.block, first_sample: start_sample, end: at + bits.pos / 8 }
+}
+
 /// Decode at most max_bytes of PCM. The destination is empty on failure.
 /// Expects a native fLaC stream; callers must strip any leading or trailing ID3 tags.
 pub fn decode_into(data: [u8], max_bytes: u64, mut pcm: Vec<u8>) -> Format fails { Error } {

@@ -148,12 +148,14 @@ priv fn parse_wav_fmt(data: [u8], off: u64, size: u64) -> WavFormat fails { file
     fail audio_err("unsupported feature: wav: unsupported wave format")
 }
 
+/// Streams PCM, float, A-law or mu-law samples to `out`.
 priv fn decode_wav_linear(
     data: [u8],
     off: u64,
     available: u64,
     fmt: WavFormat,
-) -> file_converter.Audio fails { file_converter.ConvertError } {
+    mut out: WavSink,
+) needs { std.sys.Fs } fails { file_converter.ConvertError } {
     let bps: u64 = if fmt.kind == 6u8 || fmt.kind == 7u8 {
         1u64
     } else {
@@ -165,7 +167,7 @@ priv fn decode_wav_linear(
     if total > file_converter.MAX_AUDIO_SAMPLES {
         fail audio_err("decoded audio exceeds the sample limit")
     }
-    let samples: Vec<f32> = Vec.with_capacity<f32>(total)
+    out.begin(fmt.rate, fmt.channels)?
     let at: u64 = 0u64
     while at < total {
         let p: u64 = off + at * bps
@@ -190,24 +192,25 @@ priv fn decode_wav_linear(
         } else {
             scale_signed_bits(ulaw_to_i16(data[p]).to_i32(), 16u8)
         }
-        samples.push(v)
+        out.push(v)?
         at += 1u64
     }
-    file_converter.Audio { samples, rate: fmt.rate, channels: fmt.channels }
 }
 
+/// Streams Microsoft ADPCM blocks to `out`.
 priv fn decode_wav_ms(
     data: [u8],
     off: u64,
     available: u64,
     fmt: WavFormat,
-) -> file_converter.Audio fails { file_converter.ConvertError } {
+    mut out: WavSink,
+) needs { std.sys.Fs } fails { file_converter.ConvertError } {
     let ch: u64 = fmt.channels.to_u64()
     let block_size: u64 = fmt.block_align.to_u64()
     let header_bytes: u64 = 7u64 * ch
     let blocks: u64 = available / block_size
     if block_size < header_bytes {
-        return file_converter.Audio { samples: [], rate: fmt.rate, channels: fmt.channels }
+        return
     }
     let dbytes: u64 = block_size - header_bytes
     let steps: u64 = (dbytes * 2u64) / ch
@@ -215,8 +218,7 @@ priv fn decode_wav_ms(
     if blocks > file_converter.MAX_AUDIO_SAMPLES / per_block {
         fail audio_err("decoded audio exceeds the sample limit")
     }
-    let total: u64 = blocks * per_block
-    let samples: Vec<f32> = Vec.with_capacity<f32>(total)
+    out.begin(fmt.rate, fmt.channels)?
     let bi: u64 = 0u64
     while bi < blocks {
         let base: u64 = off + bi * block_size
@@ -238,12 +240,12 @@ priv fn decode_wav_ms(
         if ok {
             c = 0u64
             while c < ch {
-                samples.push(scale_signed_bits(x2[c], 16u8))
+                out.push(scale_signed_bits(x2[c], 16u8))?
                 c += 1u64
             }
             c = 0u64
             while c < ch {
-                samples.push(scale_signed_bits(x1[c], 16u8))
+                out.push(scale_signed_bits(x1[c], 16u8))?
                 c += 1u64
             }
             let step: u64 = 0u64
@@ -277,7 +279,7 @@ priv fn decode_wav_ms(
                     x1[c] = v
                     let next_delta: i32 = MS_ADAPT[nib.to_u64()].wrapping_mul(delta[c]) >> 8
                     delta[c] = if next_delta < 16i32 { 16i32 } else { next_delta }
-                    samples.push(scale_signed_bits(v, 16u8))
+                    out.push(scale_signed_bits(v, 16u8))?
                     c += 1u64
                 }
                 step += 1u64
@@ -285,21 +287,22 @@ priv fn decode_wav_ms(
         }
         bi += 1u64
     }
-    file_converter.Audio { samples, rate: fmt.rate, channels: fmt.channels }
 }
 
+/// Streams IMA ADPCM blocks to `out`.
 priv fn decode_wav_ima(
     data: [u8],
     off: u64,
     available: u64,
     fmt: WavFormat,
-) -> file_converter.Audio fails { file_converter.ConvertError } {
+    mut out: WavSink,
+) needs { std.sys.Fs } fails { file_converter.ConvertError } {
     let ch: u64 = fmt.channels.to_u64()
     let block_size: u64 = fmt.block_align.to_u64()
     let header_bytes: u64 = 4u64 * ch
     let blocks: u64 = available / block_size
     if block_size < header_bytes {
-        return file_converter.Audio { samples: [], rate: fmt.rate, channels: fmt.channels }
+        return
     }
     let dbytes: u64 = block_size - header_bytes
     let usable: u64 = if ch == 2u64 { (dbytes / 8u64) * 8u64 } else { dbytes }
@@ -308,8 +311,7 @@ priv fn decode_wav_ima(
     if blocks > file_converter.MAX_AUDIO_SAMPLES / per_block {
         fail audio_err("decoded audio exceeds the sample limit")
     }
-    let total: u64 = blocks * per_block
-    let samples: Vec<f32> = Vec.with_capacity<f32>(total)
+    out.begin(fmt.rate, fmt.channels)?
     let bi: u64 = 0u64
     while bi < blocks {
         let base: u64 = off + bi * block_size
@@ -321,7 +323,7 @@ priv fn decode_wav_ima(
             let raw_idx: i32 = data[base + 4u64 * c + 2u64].to_i32()
             state[c] = start
             index[c] = if raw_idx > 88i32 { 88i32 } else { raw_idx }
-            samples.push(scale_signed_bits(start, 16u8))
+            out.push(scale_signed_bits(start, 16u8))?
             c += 1u64
         }
         let step: u64 = 0u64
@@ -355,18 +357,17 @@ priv fn decode_wav_ima(
                 state[c] = v
                 let ni: i32 = index[c] + IMA_INDEX[mag.to_u64()]
                 index[c] = if ni < 0i32 { 0i32 } else if ni > 88i32 { 88i32 } else { ni }
-                samples.push(scale_signed_bits(v, 16u8))
+                out.push(scale_signed_bits(v, 16u8))?
                 c += 1u64
             }
             step += 1u64
         }
         bi += 1u64
     }
-    file_converter.Audio { samples, rate: fmt.rate, channels: fmt.channels }
 }
 
-/// Decodes a RIFF/WAVE stream (PCM, float, A-law, mu-law, MS or IMA ADPCM).
-pub fn wav_decode(data: [u8]) -> file_converter.Audio fails { file_converter.ConvertError } {
+/// Decodes a RIFF/WAVE stream (PCM, float, A-law, mu-law, MS or IMA ADPCM) into `out`.
+pub fn wav_decode(data: [u8], mut out: WavSink) needs { std.sys.Fs } fails { file_converter.ConvertError } {
     if !tag_is(data, 0u64, b"RIFF") {
         fail audio_err("unsupported feature: core (probe): no suitable format reader found")
     }
@@ -419,10 +420,10 @@ pub fn wav_decode(data: [u8]) -> file_converter.Audio fails { file_converter.Con
         if data_size < rem { data_size } else { rem }
     }
     if fmt.kind == 2u8 {
-        return decode_wav_ms(data, data_off, available, fmt)?
+        decode_wav_ms(data, data_off, available, fmt, mut out)?
+    } else if fmt.kind == 0x11u8 {
+        decode_wav_ima(data, data_off, available, fmt, mut out)?
+    } else {
+        decode_wav_linear(data, data_off, available, fmt, mut out)?
     }
-    if fmt.kind == 0x11u8 {
-        return decode_wav_ima(data, data_off, available, fmt)?
-    }
-    decode_wav_linear(data, data_off, available, fmt)?
 }

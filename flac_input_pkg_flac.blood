@@ -104,6 +104,20 @@ pub fn Decoder.from_dfla(data: [u8]) -> Decoder fails { Error } {
     make_decoder(move parse_dfla(data)?)?
 }
 
+/// Configure a frame decoder from a native `fLaC` stream (metadata and audio, with no ID3
+/// tag), and return it with the byte offset of the first audio frame. Used by the converter,
+/// which decodes frame by frame so that damaged frames can be skipped. (File-converter change.)
+pub fn Decoder.from_native_stream(data: [u8]) -> (Decoder, u64) fails { Error } {
+    let info = parse_stream(data)?
+    let first = info.first
+    (make_decoder(move info)?, first)
+}
+
+/// The MD5 signature from STREAMINFO. All zero means the encoder wrote none. (File-converter change.)
+pub fn Decoder.md5(d: Decoder) -> [u8; 16] {
+    d.info.digest
+}
+
 /// Stream format and declared sample count per channel (zero means unknown).
 pub fn Decoder.info(d: Decoder) -> Info {
     Info { format: d.info.format, samples_per_channel: d.info.total }

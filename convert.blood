@@ -9,13 +9,15 @@ pub struct ConvertOptions {
 }
 
 /// Converts `input` to `output`, refusing same-format and cross-category requests.
+/// Answers warnings about a result that was written but is not complete or exact;
+/// every caller must show them.
 pub fn convert(
     input: str,
     output: str,
     from: Format,
     to: Format,
     options: ConvertOptions,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ConvertError } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ConvertError } {
     if from == to {
         fail convert_error(
             "Input and output formats are the same (${from.label()}). Nothing to convert.",
@@ -28,10 +30,27 @@ pub fn convert(
             "Cannot convert between different categories: ${from.label()} (${from_cat.label()}) → ${to.label()} (${to_cat.label()})",
         )
     }
-    match from_cat {
-        .Image => file_converter.image.convert_image(input, output, from, to, options.quality, options.verbose)?,
-        .Audio => file_converter.audio.convert_audio(input, output, from, to, options.verbose)?,
-        .Document => file_converter.doc.convert_document(input, output, from, to, options.verbose)?,
-        .Video => file_converter.video.convert_video(input, output, from, to, options.crf, options.verbose)?,
+    if from_cat == .Video && file_converter.video.is_same_file(input, output) {
+        fail convert_error("Input and output refer to the same file: ${output}")
     }
+    if from_cat == .Audio {
+        file_converter.audio.check_audio_target(to)?
+    }
+    let staged = stage_output(output)?
+    let warnings: Vec<str> = []
+    try {
+        match from_cat {
+            .Image => file_converter.image.convert_image(input, staged.path, from, to, options.quality, options.verbose)?,
+            .Audio => { warnings = file_converter.audio.convert_audio(input, staged.path, from, to, options.verbose)? }
+            .Document => { warnings = file_converter.doc.convert_document(input, staged.path, from, to, options.verbose)? }
+            .Video => file_converter.video.convert_video(input, staged.path, from, to, options.crf, options.verbose)?,
+        }
+    } catch {
+        ConvertError { message } => {
+            discard_output(staged)
+            fail convert_error(unstaged(message))
+        }
+    }
+    commit_output(staged)?
+    warnings
 }

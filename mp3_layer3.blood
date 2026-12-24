@@ -202,9 +202,9 @@ pub fn decode_layer3_frame(
     } else if hdr.version == 2 {
         if hdr.sample_index == 0 { 4 } else if hdr.sample_index == 1 { 5 } else { 3 }
     } else {
-        // MPEG-2.5: 11.025/12 kHz reuse the 16 kHz band table; 8 kHz has no
-        // table in ISO/IEC 13818-3 and is rejected by the stream prober.
-        3
+        // MPEG-2.5: 11.025/12 kHz reuse the 16 kHz band table (long blocks checked against
+        // Tables 44 and 46 of the MPEG Layer3 bitstream document); 8 kHz has its own row.
+        if hdr.sample_index == 2 { 6 } else { 3 }
     }
     let lwidth: [u64; 22] = [0; 22]
     let swidth: [u64; 13] = [0; 13]

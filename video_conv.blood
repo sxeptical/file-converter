@@ -77,11 +77,15 @@ pub fn ffmpeg_args(input: str, output: str, to: file_converter.Format, crf: u32)
 }
 
 pub fn missing_ffmpeg_message() -> str {
-    "ffmpeg is not installed or not found on PATH.\nVideo conversion requires ffmpeg.\nInstall it with:\n  macOS:   brew install ffmpeg\n  Ubuntu:  sudo apt install ffmpeg\n  Windows: https://ffmpeg.org/download.html"
+    "ffmpeg is not installed or not found on PATH, in /opt/homebrew/bin or in /usr/local/bin.\nVideo conversion requires ffmpeg.\nInstall it with:\n  macOS:   brew install ffmpeg\n  Ubuntu:  sudo apt install ffmpeg\n  Windows: https://ffmpeg.org/download.html"
 }
 
-pub fn ffmpeg_available() -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("ffmpeg")
+/// Where ffmpeg is looked for, in order: `PATH`, then the usual Homebrew and manual install
+/// directories. An app opened from Finder gets a short `PATH` that has neither of those.
+const FFMPEG_CANDIDATES: [str; 3] = ["ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+
+fn runs(program: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "-version")
     try {
         let out = std.sys.run_bytes(cmd, CAPTURE_LIMIT)?
@@ -89,6 +93,14 @@ pub fn ffmpeg_available() -> bool needs { std.sys.Process } {
     } catch {
         std.sys.IoError { .. } => false
     }
+}
+
+/// The first ffmpeg that runs.
+pub fn find_ffmpeg() -> Option<str> needs { std.sys.Process } {
+    for i in 0u64..3u64 {
+        if runs(FFMPEG_CANDIDATES[i]) { return .Some(FFMPEG_CANDIDATES[i].clone()) }
+    }
+    .None
 }
 
 /// The last five lines of ffmpeg's stderr.
@@ -109,17 +121,29 @@ fn last_lines(data: [u8]) -> str {
     std.text.from_utf8_lossy(data[start..end])
 }
 
-priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
-    if std.path.normalize(a) == std.path.normalize(b) {
+/// `path` with symbolic links resolved, or unchanged when it cannot be.
+fn resolved(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => path.clone()
+    }
+}
+
+/// Whether two paths name one file, through spelling, symbolic links or hard links.
+pub fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let ra = resolved(a)
+    let rb = resolved(b)
+    if std.path.normalize(ra) == std.path.normalize(rb) {
         return true
     }
     let sa: Option<std.sys.Stat> = try {
-        .Some(std.sys.Fs.stat(a)?)
+        .Some(std.sys.Fs.stat(ra)?)
     } catch {
         std.sys.IoError { .. } => .None
     }
     let sb: Option<std.sys.Stat> = try {
-        .Some(std.sys.Fs.stat(b)?)
+        .Some(std.sys.Fs.stat(rb)?)
     } catch {
         std.sys.IoError { .. } => .None
     }
@@ -138,17 +162,18 @@ pub fn convert_video(
     to: file_converter.Format,
     crf: Option<u32>,
     verbose: bool,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { file_converter.ConvertError } {
-    if is_same_file(input, output) {
-        fail file_converter.convert_error("Input and output refer to the same file: ${output}")
-    }
-    if !ffmpeg_available() {
+) needs { std.sys.Stdio, std.sys.Process } fails { file_converter.ConvertError } {
+    let found = find_ffmpeg()
+    let program = ""
+    if found is .Some(path) {
+        program = path.clone()
+    } else {
         fail file_converter.convert_error(missing_ffmpeg_message())
     }
     file_converter.note(verbose, "Converting video: ${input} (${from.extension()} → ${to.extension()})")
     let args = ffmpeg_args(input, output, to, crf ?? 23)
-    let cmd = std.sys.command("ffmpeg")
-    let shown = "Running: ffmpeg"
+    let cmd = std.sys.command(program)
+    let shown = "Running: ${program}"
     for a in args {
         std.sys.arg(mut cmd, a)
         shown.push(" ")
@@ -164,7 +189,7 @@ pub fn convert_video(
     }
     if !succeeded(out.status) {
         let tail = last_lines(out.stderr.view_of())
-        fail file_converter.convert_error("ffmpeg failed ${describe(out.status)}:\n${tail}")
+        fail file_converter.convert_error(file_converter.unstaged("ffmpeg failed ${describe(out.status)}:\n${tail}"))
     }
     file_converter.note(verbose, "Successfully converted: ${output}")
 }

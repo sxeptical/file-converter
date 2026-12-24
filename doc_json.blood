@@ -1,6 +1,7 @@
 namespace file_converter.doc
 
-/// serde_json parse failure (message includes `at line L column C`).
+/// JSON parse failure. The message ends with `at line L column C`: the 1-based line,
+/// and the 1-based byte column of the offending byte (just past the end at end of input).
 pub struct JsonError {
     pub message: str,
 }
@@ -40,7 +41,7 @@ fn jp_err_at(src: str, at: u64, msg: str) -> JsonError {
             last_nl = i + 1
         }
     }
-    JsonError { message: "${msg} at line ${line} column ${at - last_nl}" }
+    JsonError { message: "${msg} at line ${line} column ${at - last_nl + 1}" }
 }
 
 fn jp_is_digit(b: u8) -> bool {
@@ -59,12 +60,13 @@ fn Jp.skip_ws(mut p: Jp) {
 }
 
 fn Jp.expect_lit(mut p: Jp, lit: str) -> () fails { JsonError } {
-    if p.at + lit.len() > p.src.len() {
-        fail jp_err_at(p.src, p.src.len(), "EOF while parsing a value")
-    }
+    // Each byte is checked in turn, so the error is at the first wrong byte, or at the end of input.
     for k in 0..lit.len() {
+        if p.at + k >= p.src.len() {
+            fail jp_err_at(p.src, p.src.len(), "Unexpected end of input, expected `${lit}`")
+        }
         if p.src.byte(p.at + k) != lit.byte(k) {
-            fail jp_err_at(p.src, p.at + k, "expected ident")
+            fail jp_err_at(p.src, p.at + k, "Expected `${lit}`")
         }
     }
     p.at += lit.len()
@@ -78,15 +80,15 @@ fn jp_hex_digit(b: u8) -> u32 {
 }
 
 fn Jp.hex4(mut p: Jp) -> u32 fails { JsonError } {
-    if p.at + 4 > p.src.len() {
-        p.at = p.src.len()
-        fail jp_err_at(p.src, p.at, "EOF while parsing a string")
-    }
     let v: u32 = 0
     for k in 0..4u64 {
+        if p.at + k >= p.src.len() {
+            p.at = p.src.len()
+            fail jp_err_at(p.src, p.at, "Unexpected end of input in a \\u escape")
+        }
         let d = jp_hex_digit(p.src.byte(p.at + k))
         if d == 0xFFFF_FFFFu32 {
-            fail jp_err_at(p.src, p.at + k, "invalid escape")
+            fail jp_err_at(p.src, p.at + k, "Invalid hex digit in a \\u escape")
         }
         v = (v << 4) | d
     }
@@ -100,7 +102,7 @@ fn Jp.parse_string(mut p: Jp) -> str fails { JsonError } {
     let n = p.src.len()
     loop {
         if p.at >= n {
-            fail jp_err_at(p.src, p.at, "EOF while parsing a string")
+            fail jp_err_at(p.src, p.at, "Unexpected end of input in a string")
         }
         let b = p.src.byte(p.at)
         if b == '"' {
@@ -110,7 +112,7 @@ fn Jp.parse_string(mut p: Jp) -> str fails { JsonError } {
         if b == '\\' {
             p.at += 1
             if p.at >= n {
-                fail jp_err_at(p.src, p.at, "EOF while parsing a string")
+                fail jp_err_at(p.src, p.at, "Unexpected end of input in a string")
             }
             let e = p.src.byte(p.at)
             p.at += 1
@@ -134,25 +136,27 @@ fn Jp.parse_string(mut p: Jp) -> str fails { JsonError } {
                 let hi = p.hex4()?
                 let cp: u32 = if hi >= 0xD800 && hi <= 0xDBFF {
                     if p.at + 2 > n || p.src.byte(p.at) != '\\' || p.src.byte(p.at + 1) != 'u' {
-                        fail jp_err_at(p.src, p.at, "unexpected end of hex escape")
+                        fail jp_err_at(p.src, p.at, "High surrogate \\uD800-\\uDBFF must be followed by a \\u low surrogate")
                     }
+                    let lo_at = p.at
                     p.at += 2
                     let lo = p.hex4()?
                     if lo < 0xDC00 || lo > 0xDFFF {
-                        fail jp_err_at(p.src, p.at, "lone leading surrogate in hex escape")
+                        fail jp_err_at(p.src, lo_at, "High surrogate \\uD800-\\uDBFF must be followed by a \\u low surrogate")
                     }
                     0x10000u32 + ((hi - 0xD800u32) << 10) + (lo - 0xDC00u32)
                 } else if hi >= 0xDC00 && hi <= 0xDFFF {
-                    fail jp_err_at(p.src, p.at, "lone leading surrogate in hex escape")
+                    // The escape is six bytes long, so it starts six bytes before the current position.
+                    fail jp_err_at(p.src, p.at - 6, "Low surrogate \\uDC00-\\uDFFF without a preceding high surrogate")
                 } else {
                     hi
                 }
                 let _ = out.push_scalar(cp)
             } else {
-                fail jp_err_at(p.src, p.at - 1, "invalid escape")
+                fail jp_err_at(p.src, p.at - 1, "Invalid escape sequence in a string")
             }
         } else if b < 0x20 {
-            fail jp_err_at(p.src, p.at, "control character (\\u0000-\\u001F) found while parsing a string")
+            fail jp_err_at(p.src, p.at, "Control character in a string must be escaped (U+0000 to U+001F)")
         } else {
             out.push_byte(b)
             p.at += 1
@@ -170,27 +174,26 @@ fn Jp.parse_number(mut p: Jp) -> JsonNum fails { JsonError } {
         p.at += 1
     }
     if p.at >= n {
-        fail jp_err_at(p.src, p.at, "EOF while parsing a value")
+        fail jp_err_at(p.src, p.at, "Unexpected end of input, expected a value")
     }
     let b0 = p.src.byte(p.at)
     if b0 == '0' {
         p.at += 1
         if p.at < n && jp_is_digit(p.src.byte(p.at)) {
-            p.at += 1
-            fail jp_err_at(p.src, p.at, "invalid number")
+            fail jp_err_at(p.src, p.at, "Invalid number: a leading zero cannot be followed by another digit")
         }
     } else if b0 >= '1' && b0 <= '9' {
         p.at += 1
         while p.at < n && jp_is_digit(p.src.byte(p.at)) { p.at += 1 }
     } else {
-        fail jp_err_at(p.src, p.at, "invalid number")
+        fail jp_err_at(p.src, p.at, "Invalid number")
     }
     let is_float = false
     if p.at < n && p.src.byte(p.at) == '.' {
         is_float = true
         p.at += 1
         if p.at >= n || !jp_is_digit(p.src.byte(p.at)) {
-            fail jp_err_at(p.src, p.at, "invalid number")
+            fail jp_err_at(p.src, p.at, "Invalid number")
         }
         while p.at < n && jp_is_digit(p.src.byte(p.at)) { p.at += 1 }
     }
@@ -199,7 +202,7 @@ fn Jp.parse_number(mut p: Jp) -> JsonNum fails { JsonError } {
         p.at += 1
         if p.at < n && (p.src.byte(p.at) == '+' || p.src.byte(p.at) == '-') { p.at += 1 }
         if p.at >= n || !jp_is_digit(p.src.byte(p.at)) {
-            fail jp_err_at(p.src, p.at, "invalid number")
+            fail jp_err_at(p.src, p.at, "Invalid number")
         }
         while p.at < n && jp_is_digit(p.src.byte(p.at)) { p.at += 1 }
     }
@@ -208,10 +211,10 @@ fn Jp.parse_number(mut p: Jp) -> JsonNum fails { JsonError } {
         let v = try {
             std.num.parse_f64(tok)?
         } catch {
-            std.Malformed { .. } => fail jp_err_at(p.src, p.at, "invalid number")
+            std.Malformed { .. } => fail jp_err_at(p.src, p.at, "Invalid number")
         }
         if !std.f64.is_finite(v) {
-            fail jp_err_at(p.src, p.at, "number out of range")
+            fail jp_err_at(p.src, start, "Number is out of range")
         }
         return .Float(v)
     }
@@ -244,10 +247,10 @@ fn Jp.parse_number(mut p: Jp) -> JsonNum fails { JsonError } {
     let v = try {
         std.num.parse_f64(tok)?
     } catch {
-        std.Malformed { .. } => fail jp_err_at(p.src, p.at, "invalid number")
+        std.Malformed { .. } => fail jp_err_at(p.src, p.at, "Invalid number")
     }
     if !std.f64.is_finite(v) {
-        fail jp_err_at(p.src, p.at, "number out of range")
+        fail jp_err_at(p.src, start, "Number is out of range")
     }
     .Float(v)
 }
@@ -255,13 +258,13 @@ fn Jp.parse_number(mut p: Jp) -> JsonNum fails { JsonError } {
 fn Jp.parse_array(mut p: Jp) -> Json fails { JsonError } {
     p.depth += 1
     if p.depth > 127 {
-        fail jp_err_at(p.src, p.at, "recursion limit exceeded")
+        fail jp_err_at(p.src, p.at, "Nesting is too deep (the limit is 127 levels)")
     }
     p.at += 1
     let items: Vec<Json> = []
     p.skip_ws()
     if p.at >= p.src.len() {
-        fail jp_err_at(p.src, p.at, "EOF while parsing a list")
+        fail jp_err_at(p.src, p.at, "Unexpected end of input in an array")
     }
     if p.src.byte(p.at) == ']' {
         p.at += 1
@@ -273,7 +276,7 @@ fn Jp.parse_array(mut p: Jp) -> Json fails { JsonError } {
         items.push(v)
         p.skip_ws()
         if p.at >= p.src.len() {
-            fail jp_err_at(p.src, p.at, "EOF while parsing a list")
+            fail jp_err_at(p.src, p.at, "Unexpected end of input in an array")
         }
         let b = p.src.byte(p.at)
         if b == ',' {
@@ -284,7 +287,7 @@ fn Jp.parse_array(mut p: Jp) -> Json fails { JsonError } {
             p.at += 1
             break
         }
-        fail jp_err_at(p.src, p.at, "expected `,` or `]`")
+        fail jp_err_at(p.src, p.at, "Expected `,` or `]` in an array")
     }
     p.depth -= 1
     .Arr(items)
@@ -293,14 +296,14 @@ fn Jp.parse_array(mut p: Jp) -> Json fails { JsonError } {
 fn Jp.parse_object(mut p: Jp) -> Json fails { JsonError } {
     p.depth += 1
     if p.depth > 127 {
-        fail jp_err_at(p.src, p.at, "recursion limit exceeded")
+        fail jp_err_at(p.src, p.at, "Nesting is too deep (the limit is 127 levels)")
     }
     p.at += 1
     let entries: Vec<(str, Json)> = []
     let seen: Map<str, u64> = Map.new()
     p.skip_ws()
     if p.at >= p.src.len() {
-        fail jp_err_at(p.src, p.at, "EOF while parsing an object")
+        fail jp_err_at(p.src, p.at, "Unexpected end of input in an object")
     }
     if p.src.byte(p.at) == '}' {
         p.at += 1
@@ -310,18 +313,18 @@ fn Jp.parse_object(mut p: Jp) -> Json fails { JsonError } {
     loop {
         p.skip_ws()
         if p.at >= p.src.len() {
-            fail jp_err_at(p.src, p.at, "EOF while parsing an object")
+            fail jp_err_at(p.src, p.at, "Unexpected end of input in an object")
         }
         if p.src.byte(p.at) != '"' {
-            fail jp_err_at(p.src, p.at, "key must be a string")
+            fail jp_err_at(p.src, p.at, "Object keys must be strings")
         }
         let key = p.parse_string()?
         p.skip_ws()
         if p.at >= p.src.len() {
-            fail jp_err_at(p.src, p.at, "EOF while parsing an object")
+            fail jp_err_at(p.src, p.at, "Unexpected end of input in an object")
         }
         if p.src.byte(p.at) != ':' {
-            fail jp_err_at(p.src, p.at, "expected `:`")
+            fail jp_err_at(p.src, p.at, "Expected `:` after an object key")
         }
         p.at += 1
         let val = p.parse_value()?
@@ -334,7 +337,7 @@ fn Jp.parse_object(mut p: Jp) -> Json fails { JsonError } {
         }
         p.skip_ws()
         if p.at >= p.src.len() {
-            fail jp_err_at(p.src, p.at, "EOF while parsing an object")
+            fail jp_err_at(p.src, p.at, "Unexpected end of input in an object")
         }
         let b = p.src.byte(p.at)
         if b == ',' {
@@ -345,7 +348,7 @@ fn Jp.parse_object(mut p: Jp) -> Json fails { JsonError } {
             p.at += 1
             break
         }
-        fail jp_err_at(p.src, p.at, "expected `,` or `}`")
+        fail jp_err_at(p.src, p.at, "Expected `,` or `}` in an object")
     }
     std.slice.sort_by(mut entries, |a, b| std.text.cmp(a.0, b.0))
     p.depth -= 1
@@ -355,7 +358,7 @@ fn Jp.parse_object(mut p: Jp) -> Json fails { JsonError } {
 fn Jp.parse_value(mut p: Jp) -> Json fails { JsonError } {
     p.skip_ws()
     if p.at >= p.src.len() {
-        fail jp_err_at(p.src, p.at, "EOF while parsing a value")
+        fail jp_err_at(p.src, p.at, "Unexpected end of input, expected a value")
     }
     let b = p.src.byte(p.at)
     if b == '{' { return p.parse_object()? }
@@ -374,7 +377,7 @@ fn Jp.parse_value(mut p: Jp) -> Json fails { JsonError } {
         p.expect_lit("null")?
         return .Null
     }
-    fail jp_err_at(p.src, p.at, "expected value")
+    fail jp_err_at(p.src, p.at, "Expected a value")
 }
 
 /// Parses one JSON document (strict RFC 8259, 127-container depth limit, trailing data rejected).
@@ -383,7 +386,7 @@ pub fn json_parse(src: str) -> Json fails { JsonError } {
     let v = p.parse_value()?
     p.skip_ws()
     if p.at < p.src.len() {
-        fail jp_err_at(p.src, p.at, "trailing characters")
+        fail jp_err_at(p.src, p.at, "Unexpected characters after the JSON value")
     }
     v
 }

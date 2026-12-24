@@ -243,7 +243,7 @@ priv fn find_frame(data: [u8], from: u64, base: Option<Header>) -> u64 {
 }
 
 /// Decodes an MPEG audio stream (Layers I/II/III, MPEG-1/2/2.5) with optional ID3 tags.
-pub fn decode_mp3(data: [u8]) -> file_converter.Audio fails { file_converter.ConvertError } {
+pub fn decode_mp3(data: [u8], mut out: file_converter.audio.WavSink) needs { std.sys.Fs } fails { file_converter.ConvertError } {
     let start = skip_id3v2(data)
     let first_pos = find_frame(data, start, .None)
     if first_pos + 4 > data.len() {
@@ -253,10 +253,9 @@ pub fn decode_mp3(data: [u8]) -> file_converter.Audio fails { file_converter.Con
     let .Some(first) = first_opt else {
         fail file_converter.convert_error("No audio samples decoded")
     }
-    if first.version == 0 && first.sample_index == 2 {
-        fail file_converter.convert_error("MPEG-2.5 8 kHz is not supported: no scalefactor band table in ISO/IEC 11172-3 or 13818-3")
-    }
-    let out: Vec<f32> = Vec.with_capacity(65536)
+    // One frame's samples at a time: each frame is pushed to `out` before the next is decoded.
+    let frame_out: Vec<f32> = Vec.with_capacity(2304)
+    out.begin(first.rate, first.channels.to_u32())?
     let cap = file_converter.MAX_AUDIO_SAMPLES
     let md = MainData { buf: [0u8; 4096], len: 0, base: 0, total: 0 }
     let l3 = file_converter.mp3.layer3_state_new()
@@ -281,16 +280,17 @@ pub fn decode_mp3(data: [u8]) -> file_converter.Audio fails { file_converter.Con
                 1152
             } else if hdr.version == 3 { 1152 } else { 576 }
             let need = per_ch * hdr.channels.to_u64()
-            if out.len() + need > cap {
+            if out.pushed_count() + need > cap {
                 fail file_converter.convert_error("decoded audio exceeds the sample limit")
             }
-            let before = out.len()
+            frame_out.clear()
             if hdr.layer == 3 {
-                file_converter.mp3.decode_layer3_frame(data, hdr, pos, ds, md, mut l3, mut out)
+                file_converter.mp3.decode_layer3_frame(data, hdr, pos, ds, md, mut l3, mut frame_out)
             } else {
-                file_converter.mp3.decode_layer12_frame(data, hdr, pos, ds, mut l12, mut out)
+                file_converter.mp3.decode_layer12_frame(data, hdr, pos, ds, mut l12, mut frame_out)
             }
-            if out.len() == before { break }
+            if frame_out.len() == 0 { break }
+            out.push_all(frame_out.view_of())?
             frames_done += 1
         }
         let next_exact = pos + hdr.frame_len
@@ -305,8 +305,7 @@ pub fn decode_mp3(data: [u8]) -> file_converter.Audio fails { file_converter.Con
         }
         if np + 4 > data.len() { running = false } else { pos = np }
     }
-    if frames_done == 0 || out.len() == 0 {
+    if frames_done == 0 || out.pushed_count() == 0 {
         fail file_converter.convert_error("No audio samples decoded")
     }
-    file_converter.Audio { samples: out, rate: first.rate, channels: first.channels.to_u32() }
 }

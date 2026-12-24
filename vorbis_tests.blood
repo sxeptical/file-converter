@@ -10,6 +10,13 @@ priv fn vb_test_hex(s: str) -> Vec<u8> fails { file_converter.ConvertError } {
     std.bytes.Bytes.into_vec(move b)
 }
 
+/// True when `wav` is a WAV with the given rate and channel count whose data holds `samples`
+/// interleaved 16-bit samples.
+priv fn vb_test_check_wav(wav: [u8], rate: u32, channels: u16, samples: u64) -> bool {
+    let ds = vb_test_wav_data_start(wav)
+    std.bytes.load_u32_le(wav, 24u64) == rate && std.bytes.load_u16_le(wav, 22u64) == channels && wav.len() == ds + samples * 2u64
+}
+
 priv fn vb_test_wav_data_start(wav: [u8]) -> u64 {
     let at: u64 = 12u64
     let n = wav.len()
@@ -43,7 +50,7 @@ priv fn vb_test_pcm_within(actual: [u8], expected: [u8], tol: i32) -> bool {
 
 priv fn vb_test_err(data: [u8]) -> str {
     try {
-        let _ = decode_ogg(data)?
+        let _ = file_converter.audio.decode_to_wav(data, .Ogg)?
         ""
     } catch {
         file_converter.ConvertError { message } => message
@@ -115,10 +122,8 @@ priv const VB_TEST_BASIC_PCM: str = "7e0073ffad003dff5e0097ffbb00c4fe79002000fbf
 
 test "vorbis fixture basic decodes to the reference PCM" {
     let ogg = vb_test_hex(VB_TEST_BASIC_OGG)?
-    let audio = decode_ogg(ogg.view_of())?
-    assert audio.rate == 44100u32 && audio.channels == 1u32
-    assert audio.samples.len() == 128u64
-    let wav = file_converter.audio.wav_encode(audio)?
+    let (wav, _) = file_converter.audio.decode_to_wav(ogg.view_of(), .Ogg)?
+    assert vb_test_check_wav(wav.view_of(), 44100u32, 1u16, 128u64)
     let data_start = vb_test_wav_data_start(wav.view_of())
     assert wav.len() > data_start
     let expected = vb_test_hex(VB_TEST_BASIC_PCM)?
@@ -129,10 +134,8 @@ priv const VB_TEST_PAGED_PCM: str = "7e0073ffad003dff5e0097ffbb00c4fe79002000fbf
 
 test "vorbis fixture paged decodes to the reference PCM" {
     let ogg = vb_test_hex(VB_TEST_PAGED_OGG)?
-    let audio = decode_ogg(ogg.view_of())?
-    assert audio.rate == 44100u32 && audio.channels == 1u32
-    assert audio.samples.len() == 128u64
-    let wav = file_converter.audio.wav_encode(audio)?
+    let (wav, _) = file_converter.audio.decode_to_wav(ogg.view_of(), .Ogg)?
+    assert vb_test_check_wav(wav.view_of(), 44100u32, 1u16, 128u64)
     let data_start = vb_test_wav_data_start(wav.view_of())
     assert wav.len() > data_start
     let expected = vb_test_hex(VB_TEST_PAGED_PCM)?
@@ -143,10 +146,8 @@ priv const VB_TEST_FLOOR0_PCM: str = "0180adf0018097fb01801dfd018047050180090765
 
 test "vorbis fixture floor0 decodes to the reference PCM" {
     let ogg = vb_test_hex(VB_TEST_FLOOR0_OGG)?
-    let audio = decode_ogg(ogg.view_of())?
-    assert audio.rate == 44100u32 && audio.channels == 2u32
-    assert audio.samples.len() == 256u64
-    let wav = file_converter.audio.wav_encode(audio)?
+    let (wav, _) = file_converter.audio.decode_to_wav(ogg.view_of(), .Ogg)?
+    assert vb_test_check_wav(wav.view_of(), 44100u32, 2u16, 256u64)
     let data_start = vb_test_wav_data_start(wav.view_of())
     assert wav.len() > data_start
     let expected = vb_test_hex(VB_TEST_FLOOR0_PCM)?
@@ -157,10 +158,8 @@ priv const VB_TEST_SUBMAP3_PCM: str = "240008014b18c9ff40ff10132f000301ed17d1ff9
 
 test "vorbis fixture submap3 decodes to the reference PCM" {
     let ogg = vb_test_hex(VB_TEST_SUBMAP3_OGG)?
-    let audio = decode_ogg(ogg.view_of())?
-    assert audio.rate == 44100u32 && audio.channels == 3u32
-    assert audio.samples.len() == 384u64
-    let wav = file_converter.audio.wav_encode(audio)?
+    let (wav, _) = file_converter.audio.decode_to_wav(ogg.view_of(), .Ogg)?
+    assert vb_test_check_wav(wav.view_of(), 44100u32, 3u16, 384u64)
     let data_start = vb_test_wav_data_start(wav.view_of())
     assert wav.len() > data_start
     let expected = vb_test_hex(VB_TEST_SUBMAP3_PCM)?
@@ -171,10 +170,8 @@ priv const VB_TEST_MULTI_PCM: str = "62001600bcffddff7c003200ccff6dffccff2f00eef
 
 test "vorbis fixture multi decodes to the reference PCM" {
     let ogg = vb_test_hex(VB_TEST_MULTI_OGG)?
-    let audio = decode_ogg(ogg.view_of())?
-    assert audio.rate == 44100u32 && audio.channels == 2u32
-    assert audio.samples.len() == 256u64
-    let wav = file_converter.audio.wav_encode(audio)?
+    let (wav, _) = file_converter.audio.decode_to_wav(ogg.view_of(), .Ogg)?
+    assert vb_test_check_wav(wav.view_of(), 44100u32, 2u16, 256u64)
     let data_start = vb_test_wav_data_start(wav.view_of())
     assert wav.len() > data_start
     let expected = vb_test_hex(VB_TEST_MULTI_PCM)?
@@ -224,11 +221,14 @@ test "Ogg chaining concatenates links and multiplexing selects Vorbis" {
     let joined: Vec<u8> = []
     std.Vec.push_bytes(mut joined, basic.view_of())
     std.Vec.push_bytes(mut joined, basic.view_of())
-    let audio = decode_ogg(joined.view_of())?
-    assert audio.samples.len() == 256u64
+    let (joined_wav, _) = file_converter.audio.decode_to_wav(joined.view_of(), .Ogg)?
+    assert vb_test_check_wav(joined_wav.view_of(), 44100u32, 1u16, 256u64)
+    let joined_ds = vb_test_wav_data_start(joined_wav.view_of())
     let i: u64 = 0u64
     while i < 128u64 {
-        assert audio.samples[i] == audio.samples[i + 128u64]
+        let a = joined_ds + i * 2u64
+        let b = a + 256u64
+        assert joined_wav[a] == joined_wav[b] && joined_wav[a + 1u64] == joined_wav[b + 1u64]
         i += 1u64
     }
     // Multiplex an Opus BOS page after the Vorbis BOS page.
@@ -239,9 +239,8 @@ test "Ogg chaining concatenates links and multiplexing selects Vorbis" {
     std.Vec.push_bytes(mut mux, basic.view_of()[0u64..first_len])
     std.Vec.push_bytes(mut mux, opus_page.view_of())
     std.Vec.push_bytes(mut mux, basic.view_of()[first_len..])
-    let mux_audio = decode_ogg(mux.view_of())?
-    assert mux_audio.samples.len() == 128u64
-    let wav = file_converter.audio.wav_encode(mux_audio)?
+    let (wav, _) = file_converter.audio.decode_to_wav(mux.view_of(), .Ogg)?
+    assert vb_test_check_wav(wav.view_of(), 44100u32, 1u16, 128u64)
     let start = vb_test_wav_data_start(wav.view_of())
     let expected = vb_test_hex(VB_TEST_BASIC_PCM)?
     assert vb_test_pcm_within(wav.view_of()[start..], expected.view_of(), 0i32)

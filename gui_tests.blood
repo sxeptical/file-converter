@@ -198,7 +198,7 @@ test "headless window draws the form and toggles the About dialog" {
         assert app2.show_about
         let about_title = root.child("about_dialog").child("center").child("middle").child("panel").child("title")
         assert w.a11y.speak(about_title).contains("About File Converter")
-        assert w.a11y.speak(root.child("about_dialog").child("center").child("middle").child("panel").child("about_title")).contains("File Converter v0.2.0")
+        assert w.a11y.speak(root.child("about_dialog").child("center").child("middle").child("panel").child("about_title")).contains("File Converter v0.3.0")
     }
 }
 
@@ -276,9 +276,9 @@ test "clicking through Browse, Save As and Convert converts mp4 to mkv" {
         defer std.test.TempDir.close_quiet(move dir)
         let input = std.test.TempDir.join(dir, "clip.mp4")?
         let output = std.test.TempDir.join(dir, "clip.mkv")?
-        if !file_converter.video.ffmpeg_available() {
-            return
-        }
+        // This test needs ffmpeg to build its input clip. A missing ffmpeg is a failure here,
+        // not a silent pass: the test must not report success without exercising the conversion.
+        assert file_converter.video.find_ffmpeg().is_some()
         assert make_clip(input.clone())
         let (status, exists) = drive_headless_conversion(input, output)
         assert status == "Conversion complete: ${output}"

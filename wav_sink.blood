@@ -1,0 +1,141 @@
+namespace file_converter.audio
+
+/// Bytes of encoded samples held back before a write.
+priv const SINK_FLUSH_BYTES: u64 = 65536
+
+/// Streams decoded samples into a 16-bit PCM WAV file, so memory does not grow with the
+/// decoded length (pipes and devices excepted: see `seekable`). A decoder calls `begin` once
+/// it knows the rate and channel count, then `push` for each sample. `finish` writes the
+/// header with the final sizes; `commit` closes a finished file and `close` abandons a failed
+/// one.
+pub struct WavSink {
+    priv fd: std.os.Fd
+    priv path: str
+    /// False for a pipe or device: its header cannot be rewritten, so everything is held
+    /// until the sizes are known.
+    priv seekable: bool = true
+    priv began: bool = false
+    priv rate: u32 = 0
+    priv channels: u32 = 0
+    priv pushed: u64 = 0
+    priv pending: std.bytes.Bytes
+    /// The write failure that stopped the conversion, if any. It tells a failed write
+    /// apart from a failed decode.
+    pub io_error: Option<str> = .None
+}
+
+/// Writes `bytes` to `fd`, returning the failure text (prefixed by `prefix`) on error.
+priv fn write_or_text(fd: std.os.Fd, bytes: [u8], prefix: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("${prefix}: ${kind}"),
+    }
+}
+
+/// Opens `path` for a new WAV file, creating or truncating it.
+pub fn WavSink.open(path: str) -> WavSink needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail file_converter.convert_error(
+            "Failed to create WAV file: ${path}: ${kind}",
+        ),
+    }
+    let seekable = try {
+        std.sys.Fs.stat_fd(fd)?.kind == .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    WavSink { fd, path: path.clone(), seekable, pending: std.bytes.Bytes.with_capacity(SINK_FLUSH_BYTES) }
+}
+
+/// Fixes the format and writes a placeholder header. Call once, before the first `push`.
+pub fn WavSink.begin(mut s: WavSink, rate: u32, channels: u32) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    let header = build_wav_header(rate, channels, 0)?
+    s.rate = rate
+    s.channels = channels
+    s.began = true
+    if !s.seekable { return }
+    if write_or_text(s.fd, header.view_of(), "Failed to create WAV file: ${s.path}") is .Some(text) {
+        s.io_error = .Some(text.clone())
+        fail file_converter.convert_error(text)
+    }
+}
+
+/// Number of samples pushed so far.
+pub fn WavSink.pushed_count(s: WavSink) -> u64 {
+    s.pushed
+}
+
+/// Appends one sample, scaled to 16 bits as the original does. Fails past the sample limit.
+pub fn WavSink.push(mut s: WavSink, sample: f32) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    if s.pushed >= file_converter.MAX_AUDIO_SAMPLES {
+        fail file_converter.convert_error("decoded audio exceeds the sample limit")
+    }
+    s.pending.push_u16_le(sample_to_i16(sample).to_u16())
+    s.pushed += 1
+    if s.seekable && s.pending.len() >= SINK_FLUSH_BYTES {
+        WavSink.flush(mut s)?
+    }
+}
+
+/// Appends every sample in `samples`, in order.
+pub fn WavSink.push_all(mut s: WavSink, samples: [f32]) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    for v in samples {
+        WavSink.push(mut s, v)?
+    }
+}
+
+/// Writes the pending bytes.
+fn WavSink.flush(mut s: WavSink) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    if s.pending.len() == 0 { return }
+    if write_or_text(s.fd, s.pending.view_of(), "Failed to write audio sample") is .Some(text) {
+        s.io_error = .Some(text.clone())
+        fail file_converter.convert_error(text)
+    }
+    s.pending.clear()
+}
+
+/// Flushes and rewrites the header with the final sizes, then returns the number of
+/// samples written. A sink that never began writes nothing and returns 0. The file stays
+/// open: every caller must end with `close`, on success and on failure.
+pub fn WavSink.finish(mut s: WavSink) -> u64 needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    if !s.began { return 0 }
+    let header = build_wav_header(s.rate, s.channels, s.pushed)?
+    if !s.seekable {
+        if write_or_text(s.fd, header.view_of(), "Failed to create WAV file: ${s.path}") is .Some(text) {
+            s.io_error = .Some(text.clone())
+            fail file_converter.convert_error(text)
+        }
+        WavSink.flush(mut s)?
+        return s.pushed
+    }
+    WavSink.flush(mut s)?
+    try {
+        let _ = std.sys.Fs.write_at(s.fd, 0, header.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let text = "Failed to create WAV file: ${s.path}: ${kind}"
+            s.io_error = .Some(text.clone())
+            fail file_converter.convert_error(text)
+        }
+    }
+    s.pushed
+}
+
+/// Closes the file of a finished conversion. Some file systems report a failed write only here.
+pub fn WavSink.commit(move s: WavSink) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    let path = s.path.clone()
+    try {
+        std.sys.Fs.close(move s.fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail file_converter.convert_error("Failed to write WAV file: ${path}: ${kind}"),
+    }
+}
+
+/// Closes the file of a conversion that is abandoned.
+pub fn WavSink.close(move s: WavSink) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move s.fd)
+}

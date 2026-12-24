@@ -160,9 +160,17 @@ priv fn vb_imdct_windowed(spec: [f64], tbl: VbImdct, win: [f64]) -> Vec<f64> {
     out
 }
 
+/// The sample rate and channel count of a Vorbis logical stream, from its identification
+/// header alone.
+priv fn vb_stream_format(packets: [Vec<u8>]) -> (u32, u32) fails { file_converter.ConvertError } {
+    if packets.len() < 3u64 { fail vb_err("stream is missing Vorbis headers") }
+    let (channels_u32, rate_u32, _bs0, _bs1) = vb_parse_identification(packets[0].view_of())?
+    (rate_u32, channels_u32)
+}
+
 /// Decodes one complete Vorbis logical stream (three headers followed by
-/// audio packets) into interleaved f32 samples.
-priv fn vb_decode_stream(packets: [Vec<u8>]) -> file_converter.Audio fails { file_converter.ConvertError } {
+/// audio packets), pushing its interleaved f32 samples to `out` packet by packet.
+priv fn vb_decode_stream(packets: [Vec<u8>], mut out: file_converter.audio.WavSink) needs { std.sys.Fs } fails { file_converter.ConvertError } {
     if packets.len() < 3u64 { fail vb_err("stream is missing Vorbis headers") }
     let id_packet: [u8] = packets[0].view_of()
     let (channels_u32, rate_u32, bs0, bs1) = vb_parse_identification(id_packet)?
@@ -233,7 +241,6 @@ priv fn vb_decode_stream(packets: [Vec<u8>]) -> file_converter.Audio fails { fil
     let win_long_11: Vec<f64> = vb_make_window(bs1, true, true, true, bs0)
     let imdct_short: VbImdct = vb_make_imdct(bs0)
     let imdct_long: VbImdct = vb_make_imdct(bs1)
-    let samples: Vec<f32> = Vec.with_capacity<f32>(channels * 1024u64)
     // Previous frame's windowed right half, one row per channel.
     let prev_right: Vec<f64> = vb_zeros_f64(channels * half_max)
     let prev_n: u64 = 0u64
@@ -396,7 +403,7 @@ priv fn vb_decode_stream(packets: [Vec<u8>]) -> file_converter.Audio fails { fil
             win_short.view_of()
         }
         let out_len: u64 = if prev_valid { prev_n / 4u64 + n / 4u64 } else { 0u64 }
-        if prev_valid && out_len * channels > file_converter.MAX_AUDIO_SAMPLES - samples.len() {
+        if prev_valid && out_len * channels > file_converter.MAX_AUDIO_SAMPLES - out.pushed_count() {
             fail file_converter.convert_error("decoded audio exceeds the sample limit")
         }
         let frame: Vec<f32> = vb_zeros_f32(out_len * channels)
@@ -468,17 +475,12 @@ priv fn vb_decode_stream(packets: [Vec<u8>]) -> file_converter.Audio fails { fil
         if prev_valid {
             let si2: u64 = 0u64
             while si2 < frame.len() {
-                samples.push(frame[si2])
+                out.push(frame[si2])?
                 si2 += 1u64
             }
         }
         prev_n = n
         prev_valid = true
-    }
-    file_converter.Audio {
-        samples,
-        rate: rate_u32,
-        channels: channels_u32,
     }
 }
 

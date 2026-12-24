@@ -17,48 +17,222 @@ pub fn after_id3(data: [u8]) -> u64 {
     at
 }
 
-/// Decodes a native FLAC stream, with or without a leading ID3v2 tag, to interleaved
+/// What the decoder has seen so far, for the warnings at the end.
+priv struct FlacRun {
+    /// The next sample index per channel: where the next frame must start.
+    position: u64 = 0
+    /// Samples per channel actually written.
+    decoded: u64 = 0
+    /// Damaged or truncated regions that were skipped.
+    damaged: u64 = 0
+    /// Gaps in the frame sequence (frames that are missing, as the frame numbers show).
+    gaps: u64 = 0
+    /// True when the last damaged part runs to the end of the audio, with no frame after it.
+    tail_lost: bool = false
+    /// The MD5 of the decoded audio, if STREAMINFO carries one.
+    hashing: bool = false
+    md5: file_converter.audio.Md5Stream
+}
+
+/// Writes the samples of one decoded frame (interleaved, little-endian, `bits` per sample).
+priv fn push_frame_samples(mut out: WavSink, pcm: [u8], bits: u8) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    let width: u64 = (bits.to_u64() + 7) / 8
+    // Shift up and back down to extend the sign.
+    let unused: u32 = 32 - width.to_u32() * 8
+    let full_scale: f32 = 1.0
+    for _ in 1..bits.to_u32() { full_scale = full_scale * 2.0 }
+    let count: u64 = pcm.len() / width
+    for n in 0u64..count {
+        let word: u32 = 0u32
+        for k in 0u64..width {
+            word = word | (pcm[n * width + k].to_u32() << (8u32 * k.to_u32()))
+        }
+        let value: i32 = (word << unused).to_i32() >> unused.to_i32()
+        out.push(value.to_f32() / full_scale)?
+    }
+}
+
+/// Keeps a decoded frame: writes its samples and records any gap before it.
+priv fn accept_frame(
+    mut run: FlacRun,
+    mut out: WavSink,
+    pcm: [u8],
+    frame: file_converter.flac_native.FrameAt,
+    bits: u8,
+) needs { std.sys.Fs } fails { file_converter.ConvertError } {
+    if frame.first_sample > run.position {
+        run.gaps += 1
+    }
+    push_frame_samples(mut out, pcm, bits)?
+    if run.hashing {
+        file_converter.audio.Md5Stream.update(mut run.md5, pcm)
+    }
+    run.decoded += frame.samples_per_channel
+    run.position = frame.first_sample + frame.samples_per_channel
+}
+
+/// Decodes the frame at `at`, if it is intact and does not start before `min_sample`.
+/// Every decode error means only "not an intact frame here": the caller keeps scanning.
+priv fn try_frame(
+    mut dec: file_converter.flac_native.Decoder,
+    audio: [u8],
+    at: u64,
+    mut pcm: Vec<u8>,
+    min_sample: u64,
+) -> Option<file_converter.flac_native.FrameAt> {
+    try {
+        let frame = dec.decode_frame_at(audio, at, mut pcm)?
+        if frame.first_sample < min_sample { .None } else { .Some(frame) }
+    } catch {
+        file_converter.flac_native.Error.Truncated => .None,
+        file_converter.flac_native.Error.Malformed => .None,
+        file_converter.flac_native.Error.ChecksumMismatch => .None,
+        file_converter.flac_native.Error.Unsupported => .None,
+        file_converter.flac_native.Error.OutputTooLarge => .None,
+        file_converter.flac_native.Error.InvalidInput => .None,
+    }
+}
+
+/// Most frame candidates tried while looking past damage, over one file. Real damage meets a
+/// handful of false sync codes; this stops a crafted file from costing minutes of decoding.
+priv const RESYNC_CANDIDATES: u64 = 20000
+
+/// The first intact frame that starts at or after `from`, with its byte offset. Each
+/// candidate needs a frame sync code, and then must pass the header and frame CRCs.
+/// Gives up once `tries` is used up, and the rest is then reported as lost.
+priv fn find_next_frame(
+    mut dec: file_converter.flac_native.Decoder,
+    audio: [u8],
+    from: u64,
+    mut pcm: Vec<u8>,
+    min_sample: u64,
+    mut tries: u64,
+) -> Option<(u64, file_converter.flac_native.FrameAt)> {
+    let p: u64 = from
+    while p + 2 <= audio.len() && tries > 0 {
+        if audio[p] == 0xFF && (audio[p + 1] & 0xFE) == 0xF8 {
+            tries -= 1
+            if try_frame(mut dec, audio, p, mut pcm, min_sample) is .Some(frame) {
+                return .Some((p, frame))
+            }
+        }
+        p += 1
+    }
+    .None
+}
+
+/// The length of an APEv2 tag ending `tail`, or 0. Its 32-byte footer gives the size of
+/// the items plus footer, and flags a further 32-byte header. It is not audio.
+priv fn ape_tag_len(tail: [u8]) -> u64 {
+    let n = tail.len()
+    if n < 32 || !tag_is(tail, n - 32, b"APETAGEX") { return 0 }
+    let size: u64 = 0
+    for i in 0..4 {
+        size |= tail[n - 20 + i].to_u64() << (i * 8)
+    }
+    if (tail[n - 9] & 0x80) != 0 { size += 32 }
+    if size < 32 || size > n { return 0 }
+    size
+}
+
+/// Decodes a native FLAC stream, with or without a leading ID3v2 tag, into `out` as
 /// f32 samples (signed N-bit values divided by 2^(N-1)).
-pub fn flac_input_decode(data: [u8]) -> file_converter.Audio fails { file_converter.ConvertError } {
+///
+/// A damaged or truncated stream is decoded as far as it can be: each frame's CRCs are checked,
+/// and after a bad frame the decoder continues at the next frame that decodes. Returns warnings
+/// describing anything that is missing or does not match the stream's MD5.
+pub fn flac_input_decode(data: [u8], mut out: WavSink) -> Vec<str> needs { std.sys.Fs } fails { file_converter.ConvertError } {
     let body = data[after_id3(data)..]
     if !tag_is(body, 0, b"fLaC") { fail audio_err("flac: missing stream marker") }
-    let info = try {
-        file_converter.flac_native.probe(body)?
+    let opened = try {
+        file_converter.flac_native.Decoder.from_native_stream(body)?
     } catch {
-        _ => fail audio_err("flac: the stream header is malformed or truncated")
+        _ => fail audio_err("flac: the stream header is malformed or truncated"),
     }
+    let (dec, first) = opened
+    let info = dec.info()
     let fmt = info.format
     let bits: u8 = fmt.bits_per_sample
     let channels: u64 = fmt.channels.to_u64()
     if channels == 0 || bits < 4 || bits > 32 {
         fail audio_err("flac: unsupported channel count or sample size")
     }
-    if info.samples_per_channel > file_converter.MAX_AUDIO_SAMPLES / channels {
+    let total: u64 = info.samples_per_channel
+    if total > file_converter.MAX_AUDIO_SAMPLES / channels {
         fail audio_err("decoded audio exceeds the sample limit")
     }
-    // The decoder returns little-endian PCM, each sample padded to whole bytes.
-    let width: u64 = (bits.to_u64() + 7) / 8
-    let audio = try {
-        file_converter.flac_native.decode(body, file_converter.MAX_AUDIO_SAMPLES * width)?
-    } catch {
-        _ => fail audio_err("flac: the audio data could not be decoded")
+    // A 128-byte ID3v1 block ("TAG") can end the file. It is not audio.
+    let audio_end: u64 = body.len()
+    if body.len() >= first + 128 && tag_is(body, body.len() - 128, b"TAG") {
+        audio_end = body.len() - 128
     }
-    let count = audio.pcm_le.len() / width
-    if count > file_converter.MAX_AUDIO_SAMPLES {
-        fail audio_err("decoded audio exceeds the sample limit")
-    }
-    let full_scale: f32 = 1.0
-    for _ in 1..bits.to_u32() { full_scale = full_scale * 2.0 }
-    let unused: u32 = 32 - width.to_u32() * 8
-    let samples: Vec<f32> = Vec.with_capacity<f32>(count)
-    for n in 0..count {
-        let word: u32 = 0
-        for k in 0..width {
-            word = word | (audio.pcm_le[n * width + k].to_u32() << (8 * k.to_u32()))
+    audio_end -= ape_tag_len(body[first..audio_end])
+    let audio = body[0..audio_end]
+    let digest = dec.md5()
+    let zero_digest: [u8; 16] = [0u8; 16]
+    let hashing = !std.bytes.eq(digest, zero_digest)
+    out.begin(fmt.sample_rate, fmt.channels.to_u32())?
+    let run = FlacRun { hashing, md5: file_converter.audio.Md5Stream.new() }
+    let pcm: Vec<u8> = []
+    let pos: u64 = first
+    let tries: u64 = RESYNC_CANDIDATES
+    while pos < audio_end && !(total != 0 && run.position >= total) {
+        if try_frame(mut dec, audio, pos, mut pcm, run.position) is .Some(frame) {
+            accept_frame(mut run, mut out, pcm.view_of(), frame, bits)?
+            pos = frame.end
+            continue
         }
-        // Shift up and back down to extend the sign.
-        let value: i32 = (word << unused).to_i32() >> unused.to_i32()
-        samples.push(value.to_f32() / full_scale)
+        // A damaged or truncated frame: skip to the next one that decodes.
+        run.damaged += 1
+        if find_next_frame(mut dec, audio, pos + 1, mut pcm, run.position, mut tries) is .Some((_, frame)) {
+            accept_frame(mut run, mut out, pcm.view_of(), frame, bits)?
+            pos = frame.end
+        } else {
+            run.tail_lost = true
+            pos = audio_end
+        }
     }
-    file_converter.Audio { samples, rate: fmt.sample_rate, channels: fmt.channels.to_u32() }
+    if run.decoded == 0 {
+        fail audio_err("flac: the audio data could not be decoded")
+    }
+    let short = total != 0 && run.position < total
+    let warnings: Vec<str> = []
+    if run.gaps != 0 || short {
+        // Samples are missing: say how many were recovered.
+        let text = "The FLAC audio is incomplete: ${run.decoded}"
+        if total != 0 {
+            text = "${text} of ${total}"
+        }
+        text = "${text} samples per channel were recovered"
+        if run.damaged != 0 {
+            text = "${text}; ${run.damaged} damaged or truncated part(s) were skipped"
+        }
+        if run.gaps != 0 {
+            text = "${text}; ${run.gaps} gap(s) in the frame sequence"
+        }
+        warnings.push("${text}.")
+    } else if run.tail_lost {
+        // Without a declared total, the end of the audio cannot be checked.
+        warnings.push("The FLAC stream ends in damaged or truncated data after ${run.decoded} samples per channel, so the audio may be incomplete.")
+    } else if run.damaged != 0 {
+        let text = "The FLAC stream has ${run.damaged} damaged part(s) that were skipped"
+        if total != 0 {
+            text = "${text}; all ${total} declared samples per channel were recovered"
+        } else {
+            text = "${text}; the audio may be incomplete"
+        }
+        warnings.push("${text}.")
+    }
+    // The MD5 covers every sample in order, so it can be checked whenever none are missing.
+    let verifiable = run.gaps == 0 && !run.tail_lost && (if total != 0 { run.position == total } else { run.damaged == 0 })
+    if hashing && verifiable {
+        let actual = file_converter.audio.Md5Stream.finish(mut run.md5)
+        if !std.bytes.eq(actual, digest) {
+            warnings.push("The decoded FLAC audio does not match the MD5 checksum stored in the file, so it may contain errors.")
+        }
+    }
+    if total != 0 && run.position >= total && pos < audio_end {
+        warnings.push("${audio_end - pos} bytes after the last declared sample of the FLAC stream were ignored.")
+    }
+    warnings
 }

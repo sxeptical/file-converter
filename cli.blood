@@ -20,7 +20,7 @@ pub struct UsageError {
     pub message: str
 }
 
-pub const VERSION: str = "file-convert 0.2.0"
+pub const VERSION: str = "file-convert 0.3.0"
 
 pub fn help_text() -> str {
     "A local CLI file converter for images, audio, documents, and video\n\nUsage:\n  file-convert                      Open the window\n  file-convert convert [OPTIONS] -i <PATH> -o <PATH>\n  file-convert list\n\nOptions for convert:\n  -i, --input <PATH>     Input file path\n  -o, --output <PATH>    Output file path\n  -f, --from <FMT>       Override input format (detected from extension by default)\n  -t, --to <FMT>         Override output format (detected from extension by default)\n  -q, --quality <0-100>  Image quality (JPEG)\n      --crf <VALUE>      Video CRF value (lower = better quality, default 23)\n  -v, --verbose          Verbose output\n\n  -h, --help             Print help\n  -V, --version          Print version\n\nUse 'file-convert list' to see all supported conversions.\n"
@@ -199,5 +199,7 @@ fn resolve(flag: str, path: str, is_input: bool) -> file_converter.Format needs 
 pub fn run_convert(command: ConvertCommand) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { file_converter.ConvertError } {
     let from = resolve(command.from, command.input, true)?
     let to = resolve(command.to, command.output, false)?
-    file_converter.convert(command.input, command.output, from, to, command.options)?
+    for warning in file_converter.convert(command.input, command.output, from, to, command.options)? {
+        std.sys.Stdio.eprintln("Warning: ${warning}")
+    }
 }

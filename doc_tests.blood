@@ -15,7 +15,7 @@ fn doc_test_convert(
     to: file_converter.Format,
 ) -> str needs { std.sys.Fs, std.sys.Stdio } {
     try {
-        file_converter.doc.convert_document(input, output, from, to, false)?
+        let _ = file_converter.doc.convert_document(input, output, from, to, false)?
         ""
     } catch {
         file_converter.ConvertError { message } => message
@@ -160,7 +160,7 @@ test "malformed and truncated inputs fail cleanly" {
         doc_test_write(badjson, "{\"a\":1}")?
         assert doc_test_convert(badjson, csvp, .Json, .Csv).contains("Failed to parse JSON")
         doc_test_write(badjson, "[{\"a\":1}] trailing")?
-        assert doc_test_convert(badjson, csvp, .Json, .Csv).contains("trailing characters")
+        assert doc_test_convert(badjson, csvp, .Json, .Csv).contains("Unexpected characters after the JSON value at line 1 column 11")
         // Deep JSON nesting is rejected by the depth limit, not a stack overflow.
         let deep = "${std.text.repeat("[", 150)}1${std.text.repeat("]", 150)}"
         doc_test_write(badjson, "{\"a\":[{${deep}}]}")?

@@ -27,7 +27,7 @@ test "convert_video refuses same input and output file" {
         let path = std.test.TempDir.join(dir, "clip.mp4")?
         std.sys.Fs.write(path, b"keep-me")?
         let msg = try {
-            convert_video(path, path, .Mp4, .Mkv, .None, false)?
+            file_converter.convert(path, path, .Mp4, .Mkv, file_converter.ConvertOptions {})?
             ""
         } catch {
             file_converter.ConvertError { message } => message

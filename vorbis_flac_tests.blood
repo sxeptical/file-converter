@@ -20,15 +20,15 @@ const TINY_OGG_FLAC: [u8; 281] = [
 ]
 
 test "decodes FLAC in an Ogg container" {
-    let audio = decode_ogg(TINY_OGG_FLAC)?
-    assert audio.rate == 8000
-    assert audio.channels == 1
-    assert audio.samples.len() == 80
+    let (wav, _) = file_converter.audio.decode_to_wav(TINY_OGG_FLAC, .Ogg)?
+    assert std.bytes.load_u32_le(wav, 24u64) == 8000u32
+    assert wav[22] == 1
+    assert wav.len() == 44 + 80 * 2
 }
 
 test "a truncated Ogg FLAC stream is an error" {
     let refused = try {
-        let _ = decode_ogg(TINY_OGG_FLAC[0..60])?
+        let _ = file_converter.audio.decode_to_wav(TINY_OGG_FLAC[0..60], .Ogg)?
         false
     } catch {
         file_converter.ConvertError { .. } => true

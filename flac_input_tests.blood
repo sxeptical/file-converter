@@ -1,0 +1,65 @@
+namespace file_converter.audio
+
+/// A mono 8-bit FLAC stream with three verbatim frames of 16, 16 and 8 samples and a STREAMINFO MD5.
+const SMALL_FLAC: [u8; 112] = b"\x66\x4c\x61\x43\x80\x00\x00\x22\x00\x10\x00\x10\x00\x00\x00\x00\x00\x00\x01\xf4\x00\x70\x00\x00\x00\x28\xfb\xc8\xc4\xa7\x72\x76\x78\xa5\xc2\x65\x86\x07\x6a\x43\x30\x4b\xff\xf8\x60\x00\x00\x0f\xc7\x02\x9c\xc1\xe6\x0b\x30\x55\xb2\xd7\xfc\x21\x46\xa3\xc8\xed\x12\x37\xb2\xe3\xff\xf8\x60\x00\x01\x0f\xd2\x02\x5c\xb9\xde\x03\x28\x4d\xaa\xcf\xf4\x19\x3e\x63\xc0\xe5\x0a\x2f\xf7\xf6\xff\xf8\x60\x00\x02\x07\xd5\x02\x54\xb1\xd6\xfb\x20\x45\xa2\xc7\x9b\x52"
+
+/// `SMALL_FLAC` without its last byte: the last frame is truncated.
+const SMALL_FLAC_TRUNCATED: [u8; 111] = b"\x66\x4c\x61\x43\x80\x00\x00\x22\x00\x10\x00\x10\x00\x00\x00\x00\x00\x00\x01\xf4\x00\x70\x00\x00\x00\x28\xfb\xc8\xc4\xa7\x72\x76\x78\xa5\xc2\x65\x86\x07\x6a\x43\x30\x4b\xff\xf8\x60\x00\x00\x0f\xc7\x02\x9c\xc1\xe6\x0b\x30\x55\xb2\xd7\xfc\x21\x46\xa3\xc8\xed\x12\x37\xb2\xe3\xff\xf8\x60\x00\x01\x0f\xd2\x02\x5c\xb9\xde\x03\x28\x4d\xaa\xcf\xf4\x19\x3e\x63\xc0\xe5\x0a\x2f\xf7\xf6\xff\xf8\x60\x00\x02\x07\xd5\x02\x54\xb1\xd6\xfb\x20\x45\xa2\xc7\x9b"
+
+/// `SMALL_FLAC` with one payload byte of the middle frame changed, so its CRC-16 fails.
+const SMALL_FLAC_DAMAGED: [u8; 112] = b"\x66\x4c\x61\x43\x80\x00\x00\x22\x00\x10\x00\x10\x00\x00\x00\x00\x00\x00\x01\xf4\x00\x70\x00\x00\x00\x28\xfb\xc8\xc4\xa7\x72\x76\x78\xa5\xc2\x65\x86\x07\x6a\x43\x30\x4b\xff\xf8\x60\x00\x00\x0f\xc7\x02\x9c\xc1\xe6\x0b\x30\x55\xb2\xd7\xfc\x21\x46\xa3\xc8\xed\x12\x37\xb2\xe3\xff\xf8\x60\x00\x01\x0f\xd2\x02\x5c\xb9\xde\x03\x72\x4d\xaa\xcf\xf4\x19\x3e\x63\xc0\xe5\x0a\x2f\xf7\xf6\xff\xf8\x60\x00\x02\x07\xd5\x02\x54\xb1\xd6\xfb\x20\x45\xa2\xc7\x9b\x52"
+
+/// The STREAMINFO block only, with no audio frames.
+const SMALL_FLAC_HEADER_ONLY: [u8; 42] = b"\x66\x4c\x61\x43\x80\x00\x00\x22\x00\x10\x00\x10\x00\x00\x00\x00\x00\x00\x01\xf4\x00\x70\x00\x00\x00\x28\xfb\xc8\xc4\xa7\x72\x76\x78\xa5\xc2\x65\x86\x07\x6a\x43\x30\x4b"
+
+test "streaming MD5 matches the one-shot MD5 for every length and split" {
+    let data: Vec<u8> = []
+    for i in 0u64..300u64 {
+        data.push(((i * 7u64 + 3u64) % 256u64).to_u8())
+    }
+    for n in [0u64, 1u64, 55u64, 56u64, 63u64, 64u64, 65u64, 127u64, 128u64, 300u64] {
+        let want = std.crypto.md5(data[0..n])
+        let whole = Md5Stream.new()
+        Md5Stream.update(mut whole, data[0..n])
+        assert std.bytes.eq(Md5Stream.finish(mut whole), want)
+        for cut in [0u64, 1u64, 17u64, 64u64] {
+            if cut <= n {
+                let parts = Md5Stream.new()
+                Md5Stream.update(mut parts, data[0..cut])
+                Md5Stream.update(mut parts, data[cut..n])
+                assert std.bytes.eq(Md5Stream.finish(mut parts), want)
+            }
+        }
+    }
+}
+
+test "an intact FLAC stream decodes completely with no warning" {
+    let (wav, warnings) = decode_to_wav(SMALL_FLAC, .Flac)?
+    assert warnings.len() == 0
+    assert wav.len() == 44 + 40 * 2
+}
+
+test "a truncated FLAC stream keeps its complete frames and warns that it is incomplete" {
+    let (wav, warnings) = decode_to_wav(SMALL_FLAC_TRUNCATED, .Flac)?
+    assert wav.len() == 44 + 32 * 2
+    assert warnings.len() == 1
+    assert warnings[0].contains("incomplete")
+}
+
+test "a damaged FLAC frame is skipped and the gap is reported" {
+    let (wav, warnings) = decode_to_wav(SMALL_FLAC_DAMAGED, .Flac)?
+    assert wav.len() == 44 + 24 * 2
+    assert warnings.len() == 1
+    assert warnings[0].contains("incomplete")
+    assert warnings[0].contains("gap")
+}
+
+test "a FLAC stream with no audio frames is an error" {
+    let refused = try {
+        let _ = decode_to_wav(SMALL_FLAC_HEADER_ONLY, .Flac)?
+        false
+    } catch {
+        file_converter.ConvertError { .. } => true
+    }
+    assert refused
+}

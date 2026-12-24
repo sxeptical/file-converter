@@ -1190,24 +1190,26 @@ priv const ALIAS_CA: [f64; 8] = [
     -0.09457419252642066, -0.04096558288530405, -0.01419856857247115, -0.0036999746737600373,
 ]
 
-/// Scalefactor band widths, long blocks: [22 rates] order 44.1k,48k,32k (11172-3 Table 3-B.8 with implicit last band = 576-sum), then 16k,22.05k,24k (13818-3 Table B.2).
-priv const SFB_LONG: [u16; 132] = [
+/// Scalefactor band widths, long blocks: [22 rates] order 44.1k,48k,32k (11172-3 Table 3-B.8 with implicit last band = 576-sum), then 16k,22.05k,24k (13818-3 Table B.2), then 8k (MPEG-2.5 only; Table 42 of "MPEG Layer3 Bitstream Syntax and Decoding", https://mp3guessenc.sourceforge.io/MPEG%20Layer3%20Bitstream%20Syntax%20and%20Decoding.pdf).
+priv const SFB_LONG: [u16; 154] = [
     4, 4, 4, 4, 4, 4, 6, 6, 8, 8, 10, 12, 16, 20, 24, 28, 34, 42, 50, 54, 76, 158,
     4, 4, 4, 4, 4, 4, 6, 6, 6, 8, 10, 12, 16, 18, 22, 28, 34, 40, 46, 54, 54, 192,
     4, 4, 4, 4, 4, 4, 6, 6, 8, 10, 12, 16, 20, 24, 30, 38, 46, 56, 68, 84, 102, 26,
     6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 38, 46, 52, 60, 68, 58, 54,
     6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 38, 46, 52, 60, 68, 58, 54,
     6, 6, 6, 6, 6, 6, 8, 10, 12, 14, 16, 18, 22, 26, 32, 38, 46, 54, 62, 70, 76, 36,
+    12, 12, 12, 12, 12, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 76, 90, 2, 2, 2, 2, 2,
 ]
 
-/// Scalefactor band widths, short blocks: same rate order; 12 transmitted + implicit last = 192-sum for MPEG-1, 13 listed for MPEG-2.
-priv const SFB_SHORT: [u16; 78] = [
+/// Scalefactor band widths, short blocks: same rate order; 12 transmitted + implicit last = 192-sum for MPEG-1, 13 listed for MPEG-2. The 8 kHz row (Table 43 of the same document) is last.
+priv const SFB_SHORT: [u16; 91] = [
     4, 4, 4, 4, 6, 8, 10, 12, 14, 18, 22, 30, 56,
     4, 4, 4, 4, 6, 6, 10, 12, 14, 16, 20, 26, 66,
     4, 4, 4, 4, 6, 8, 12, 16, 20, 26, 34, 42, 12,
     4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 30, 40, 18,
     4, 4, 4, 6, 6, 8, 10, 14, 18, 26, 32, 42, 18,
     4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 32, 44, 12,
+    8, 8, 8, 12, 16, 20, 24, 28, 36, 2, 2, 2, 26,
 ]
 
 /// Table 3-B.4: Layer II classes of quantization (nlevels).

@@ -38,6 +38,8 @@ pub struct ConvertOutcome {
     pub ok: bool
     pub output: str
     pub error: str
+    /// Set when the file was written but is incomplete or approximate.
+    pub warning: str = ""
 }
 
 /// Window state, mirroring the original app's fields.
@@ -212,7 +214,9 @@ pub fn begin_conversion(mut s: State) -> bool {
 /// Applies a finished conversion outcome to the status line.
 pub fn apply_outcome(mut s: State, outcome: ConvertOutcome) {
     s.converting = false
-    if outcome.ok {
+    if outcome.ok && !outcome.warning.is_empty() {
+        s.status = "Warning: ${outcome.warning} Saved: ${outcome.output}"
+    } else if outcome.ok {
         s.status = "Conversion complete: ${outcome.output}"
     } else {
         s.status = "Error: ${outcome.error}"
@@ -247,8 +251,8 @@ pub fn take_pending_job(mut s: State) -> Option<ConvertJob> {
 
 fn run_job_worker(job: ConvertJob, slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let outcome: ConvertOutcome = try {
-        file_converter.convert(job.input, job.output, job.from, job.to, file_converter.ConvertOptions { quality: job.quality, crf: job.crf })?
-        ConvertOutcome { ok: true, output: job.output.clone(), error: "" }
+        let warnings = file_converter.convert(job.input, job.output, job.from, job.to, file_converter.ConvertOptions { quality: job.quality, crf: job.crf })?
+        ConvertOutcome { ok: true, output: job.output.clone(), error: "", warning: std.text.join(warnings, " ") }
     } catch {
         file_converter.ConvertError { message } => ConvertOutcome { ok: false, output: "", error: message }
     }
@@ -281,6 +285,8 @@ pub fn job_loop(ch: std.sync.Channel<ConvertJob>, move slot: std.sync.Shared<std
 pub fn status_color(s: State) -> ui.Color {
     if s.converting {
         ui.Color.srgb(100u8, 160u8, 255u8, 1.0)
+    } else if s.status.starts_with("Warning") {
+        ui.Color.srgb(230u8, 170u8, 40u8, 1.0)
     } else if s.status.starts_with("Error") || s.status.starts_with("Could not detect") {
         ui.Color.srgb(220u8, 80u8, 80u8, 1.0)
     } else {
@@ -379,7 +385,7 @@ pub fn draw_state(s: State, mut v: ui.View<Msg>) {
         }
     }
         ui.kit.dialog(mut v, "about_dialog", s.show_about, "About File Converter", .Dark, .CloseAbout) { mut v =>
-            v.text("about_title", "File Converter v0.2.0", v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }))
+            v.text("about_title", "File Converter v0.3.0", v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }))
             ui.kit.divider_h(mut v, "about_sep1", .Dark)
             v.text("about_desc", "A local file converter for images, audio, documents, and video.", label_st)
             v.text("about_conversions", "Supported conversions:", label_st)
@@ -495,7 +501,14 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.s
             mut s,
             shell,
             { _w, st, mut v => draw_state(st, mut v) },
-            { mut st, move m, mut c => update(mut st, move m, mut c) },
+            // The result is applied while handling the poll, so the same turn redraws it.
+            // Applying it after `next` returns would leave the old frame on screen.
+            { mut st, move m, mut c =>
+                if m is .PollResult {
+                    let _applied = poll_slot(mut st, slot)
+                }
+                update(mut st, move m, mut c)
+            },
         ) {
             if s.job is .Some(_) {
                 clear_slot(slot)
@@ -504,7 +517,6 @@ pub fn run_gui() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.s
                 }
                 let _sent = sink.send(move job)
             }
-            poll_slot(mut s, slot)
         }
         sink.close()
         let _joined = std.tasks.Task.join(move worker)

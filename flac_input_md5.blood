@@ -1,0 +1,126 @@
+namespace file_converter.audio
+
+/// MD5 (RFC 1321) computed over bytes fed in pieces, so a checksum of decoded audio needs
+/// only a 64-byte block buffer, not the whole audio. The rotate amounts are RFC 1321's
+/// table, and the constants are the RFC's definition: T[i] = floor(2^32 * |sin(i + 1)|).
+pub struct Md5Stream {
+    priv state: [u32; 4]
+    priv block: [u8; 64]
+    priv filled: u64 = 0
+    priv total: u64 = 0
+    priv k: [u32; 64]
+}
+
+priv const MD5_SHIFT: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]
+
+/// A new MD5 computation over no bytes yet.
+pub fn Md5Stream.new() -> Md5Stream {
+    let k: [u32; 64] = [0u32; 64]
+    for i in 0u64..64u64 {
+        let v: f64 = std.f64.abs(std.f64.sin((i + 1u64).to_f64()))
+        k[i] = (v * 4294967296.0).to_u64().to_u32()
+    }
+    Md5Stream {
+        state: [0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32],
+        block: [0u8; 64],
+        k,
+    }
+}
+
+/// One 64-byte block through the four rounds (RFC 1321, section 3.4).
+priv fn md5_block(state: [u32; 4], block: [u8], k: [u32]) -> [u32; 4] {
+    let m: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        m[i] = std.bytes.load_u32_le(block, i * 4u64)
+    }
+    let a: u32 = state[0]
+    let b: u32 = state[1]
+    let c: u32 = state[2]
+    let d: u32 = state[3]
+    for i in 0u64..64u64 {
+        let f: u32 = 0u32
+        let g: u64 = 0u64
+        if i < 16u64 {
+            f = (b & c) | ((b ^ 0xffff_ffffu32) & d)
+            g = i
+        } else if i < 32u64 {
+            f = (d & b) | ((d ^ 0xffff_ffffu32) & c)
+            g = (5u64 * i + 1u64) % 16u64
+        } else if i < 48u64 {
+            f = b ^ c ^ d
+            g = (3u64 * i + 5u64) % 16u64
+        } else {
+            f = c ^ (b | (d ^ 0xffff_ffffu32))
+            g = (7u64 * i) % 16u64
+        }
+        let sum: u32 = a.wrapping_add(f).wrapping_add(k[i]).wrapping_add(m[g])
+        let s: u32 = MD5_SHIFT[i]
+        let rotated: u32 = (sum << s) | (sum >> (32u32 - s))
+        a = d
+        d = c
+        c = b
+        b = b.wrapping_add(rotated)
+    }
+    [state[0].wrapping_add(a), state[1].wrapping_add(b), state[2].wrapping_add(c), state[3].wrapping_add(d)]
+}
+
+/// Feeds `data` into the computation. Whole 64-byte blocks are hashed straight from `data`;
+/// only a partial block at either end is copied into the buffer.
+pub fn Md5Stream.update(mut m: Md5Stream, data: [u8]) {
+    let n: u64 = data.len()
+    m.total += n
+    let i: u64 = 0u64
+    while m.filled != 0u64 && i < n {
+        m.block[m.filled] = data[i]
+        m.filled += 1u64
+        i += 1u64
+        if m.filled == 64u64 {
+            m.state = md5_block(m.state, m.block, m.k)
+            m.filled = 0u64
+        }
+    }
+    while n - i >= 64u64 {
+        m.state = md5_block(m.state, data[i..i + 64u64], m.k)
+        i += 64u64
+    }
+    while i < n {
+        m.block[m.filled] = data[i]
+        m.filled += 1u64
+        i += 1u64
+    }
+}
+
+/// Pads the last block, finishes the computation and returns the 16-byte digest.
+pub fn Md5Stream.finish(mut m: Md5Stream) -> [u8; 16] {
+    let bit_len: u64 = m.total.wrapping_mul(8u64)
+    m.block[m.filled] = 0x80u8
+    m.filled += 1
+    if m.filled > 56 {
+        while m.filled < 64 {
+            m.block[m.filled] = 0u8
+            m.filled += 1
+        }
+        m.state = md5_block(m.state, m.block, m.k)
+        m.filled = 0
+    }
+    while m.filled < 56 {
+        m.block[m.filled] = 0u8
+        m.filled += 1
+    }
+    for j in 0u64..8u64 {
+        m.block[56u64 + j] = (bit_len >> (8u64 * j)).to_u8()
+    }
+    m.state = md5_block(m.state, m.block, m.k)
+    let out: [u8; 16] = [0u8; 16]
+    for w in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            out[w * 4u64 + j] = (m.state[w] >> (8u32 * j.to_u32())).to_u8()
+        }
+    }
+    out
+}

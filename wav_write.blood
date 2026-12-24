@@ -1,5 +1,8 @@
 namespace file_converter.audio
 
+/// The WAV header for `sample_count` 16-bit samples. It is written twice: first with
+/// a zero count, so the data starts at the right offset, and again with the final
+/// count once decoding has finished (see `WavSink.finish`).
 priv fn build_wav_header(
     rate: u32,
     channels: u32,
@@ -54,92 +57,4 @@ priv fn build_wav_header(
     out.push_bytes(b"data")
     out.push_u32_le(data_bytes.to_u32())
     out
-}
-
-priv fn write_wav_stream(
-    fd: std.os.Fd,
-    header: [u8],
-    audio: file_converter.Audio,
-    output: str,
-) needs { std.sys.Fs } fails { file_converter.ConvertError } {
-    try {
-        std.sys.Fs.write_all(fd, header)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail file_converter.convert_error(
-            "Failed to create WAV file: ${output}: ${kind}",
-        )
-    }
-    let buf = std.bytes.Bytes.with_capacity(65536u64)
-    let count = audio.samples.len()
-    let at: u64 = 0u64
-    while at < count {
-        let end: u64 = if count - at > 32768u64 { at + 32768u64 } else { count }
-        while at < end {
-            buf.push_u16_le(sample_to_i16(audio.samples[at]).to_u16())
-            at += 1u64
-        }
-        try {
-            std.sys.Fs.write_all(fd, buf.view_of())?
-        } catch {
-            std.sys.IoError { kind, .. } => fail file_converter.convert_error(
-                "Failed to write audio sample: ${kind}",
-            )
-        }
-        buf.clear()
-    }
-}
-
-/// Writes a 16-bit PCM WAV to `output`. Regular and new files are written atomically via
-/// a temporary file in the same directory and renamed into place; symlinks and non-regular
-/// files are truncated in place.
-pub fn wav_write_file(
-    output: str,
-    audio: file_converter.Audio,
-) needs { std.sys.Fs } fails { file_converter.ConvertError } {
-    let header = build_wav_header(audio.rate, audio.channels, audio.samples.len())?
-    if file_converter.should_write_in_place(output)? {
-        let fd: std.os.Fd = try {
-            std.sys.Fs.open(output, std.sys.OpenHow.Truncate)?
-        } catch {
-            std.sys.IoError { kind, .. } => fail file_converter.convert_error(
-                "Failed to create WAV file: ${output}: ${kind}",
-            )
-        }
-        defer std.sys.Fs.close_quiet(move fd)
-        write_wav_stream(fd, header.view_of(), audio, output)?
-        return
-    }
-    let (fd, tmp) = file_converter.open_atomic_temp(output)?
-    let write_err: Option<file_converter.ConvertError> = try {
-        write_wav_stream(fd, header.view_of(), audio, output)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    let close_err: Option<file_converter.ConvertError> = try {
-        std.sys.Fs.close(move fd)?
-        .None
-    } catch {
-        std.sys.IoError { kind, .. } => .Some(file_converter.convert_error(
-            "Failed to create WAV file: ${output}: ${kind}",
-        ))
-    }
-    if write_err is .Some(e) {
-        let _ = file_converter.remove_quiet(tmp)
-        fail e
-    }
-    if close_err is .Some(e) {
-        let _ = file_converter.remove_quiet(tmp)
-        fail e
-    }
-    try {
-        std.sys.Fs.rename(tmp, output)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            let _ = file_converter.remove_quiet(tmp)
-            fail file_converter.convert_error(
-                "Failed to create WAV file: ${output}: ${kind}",
-            )
-        }
-    }
 }

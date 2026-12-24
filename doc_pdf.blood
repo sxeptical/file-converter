@@ -1,8 +1,10 @@
 namespace file_converter.doc
 
 // PDF layout reproducing printpdf's `write_text_to_pdf` arithmetic:
-// A4 pages, built-in Times-Roman 11pt, WinAnsiEncoding, 25mm margins,
-// 14pt line height, wrapping by UTF-8 byte length * 11 * 0.28 > 160.
+// A4 pages, 25mm margins, 14pt line height, wrapping by UTF-8 byte length * 11 * 0.28 > 160.
+// Text in WinAnsi uses the built-in Times-Roman 11pt font, as before. A line with any other visible
+// character is drawn with embedded TrueType subsets of installed fonts (pdf_font.blood), using their
+// real advance widths; such lines wrap by character when a word is too wide (CJK text).
 
 const PDF_X_MM: f64 = 25.0
 const PDF_TOP_MM: f64 = 297.0 - 25.0
@@ -22,7 +24,10 @@ fn fmt_coord(x: f64) -> str {
     s
 }
 
-/// Standard PDF WinAnsiEncoding (ISO 32000-1, Annex D.2); scalars outside it answer `.None`.
+/// Standard PDF WinAnsiEncoding (ISO 32000-1, Annex D.2, WIN column). Checked entry by entry
+/// against that table: codes 0x20-0x7E and 0xA0-0xFF are the same code points, and 0x80-0x9F map as
+/// listed below. U+00AD answers `.None`: Annex D gives code 255 as soft hyphen, which this writer
+/// has always dropped. Scalars outside the table answer `.None`.
 fn winansi_byte(cp: u32) -> Option<u8> {
     if cp >= 0x20 && cp <= 0x7E { return .Some(cp.to_u8()) }
     if cp >= 0xA0 && cp <= 0xFF {
@@ -73,6 +78,14 @@ fn is_visible_scalar(cp: u32) -> bool {
         || (cp >= 0x2060 && cp <= 0x2064) || (cp >= 0xFE00 && cp <= 0xFE0F) || cp == 0xFEFF)
 }
 
+/// Scripts that need shaping or run right to left (Hebrew, Arabic, Syriac, Indic, Thai,
+/// Tibetan, Myanmar, Khmer and related). They are drawn one character at a time, without
+/// joining or reordering.
+fn is_complex_scalar(cp: u32) -> bool {
+    (cp >= 0x0590 && cp <= 0x109F) || (cp >= 0x1780 && cp <= 0x17FF) || (cp >= 0xFB1D && cp <= 0xFDFF)
+        || (cp >= 0xFE70 && cp <= 0xFEFC)
+}
+
 fn winansi_hex(mut out: std.bytes.Bytes, text: [u8]) {
     let i: u64 = 0
     while i < text.len() {
@@ -96,6 +109,29 @@ fn winansi_hex(mut out: std.bytes.Bytes, text: [u8]) {
     }
 }
 
+/// Whether the text of `s[ls..le]` holds a visible scalar outside WinAnsi.
+fn line_needs_fonts(text: str, ls: u64, le: u64) -> bool {
+    let i = ls
+    while i < le {
+        let (cp, l) = doc_char_at(text, i)
+        if is_visible_scalar(cp) {
+            if winansi_byte(cp) is .None { return true }
+        }
+        i += l
+    }
+    false
+}
+
+fn has_complex_script(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let (cp, l) = doc_char_at(text, i)
+        if is_complex_scalar(cp) { return true }
+        i += l
+    }
+    false
+}
+
 fn pdf_emit_line(mut page: std.bytes.Bytes, text: [u8], y_mm: f64) -> u64 {
     let before = page.len()
     page.push_str("BT\n/Times-Roman 11 Tf\n")
@@ -105,6 +141,31 @@ fn pdf_emit_line(mut page: std.bytes.Bytes, text: [u8], y_mm: f64) -> u64 {
     page.push_str(" Td\n<")
     winansi_hex(mut page, text)
     page.push_str("> Tj\nET\n")
+    page.len() - before
+}
+
+/// One line drawn with embedded fonts. `items` holds (font index, glyph id, width in thousandths of
+/// an em). Each run of one font is shown with that font's `Tf`, and the text advances by the widths.
+fn pdf_emit_rich_line(mut page: std.bytes.Bytes, items: [(u64, u64, u64)], y_mm: f64) -> u64 {
+    let before = page.len()
+    page.push_str("BT\n")
+    page.push_str(fmt_coord(PDF_X_MM * 2.834646))
+    page.push_byte(' ')
+    page.push_str(fmt_coord(y_mm * 2.834646))
+    page.push_str(" Td\n")
+    let i: u64 = 0
+    while i < items.len() {
+        let (font, _, _) = items[i]
+        page.push_str("/F${font + 1} 11 Tf\n<")
+        while i < items.len() {
+            let (f2, gid, _) = items[i]
+            if f2 != font { break }
+            pdf_font_hex4(mut page, gid)
+            i += 1
+        }
+        page.push_str("> Tj\n")
+    }
+    page.push_str("ET\n")
     page.len() - before
 }
 
@@ -124,11 +185,43 @@ fn push_pad10(mut out: std.bytes.Bytes, v: u64) {
     out.push_str(s)
 }
 
-fn build_pdf(pages: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+/// The objects of one embedded font, from object `base`: Type0 font, CIDFontType2 descendant,
+/// descriptor, the compressed TrueType program, and the ToUnicode CMap.
+fn pdf_write_font(mut out: std.bytes.Bytes, mut offsets: Vec<u64>, f: PdfFont, base: u64) {
+    pdf_start_obj(mut out, mut offsets, base)
+    out.push_str("<< /Type /Font /Subtype /Type0 /BaseFont /FCSUBS+${f.name} /Encoding /Identity-H /DescendantFonts [${base + 1} 0 R] /ToUnicode ${base + 4} 0 R >>\nendobj\n")
+    pdf_start_obj(mut out, mut offsets, base + 1)
+    let widths = pdf_font_widths(f)
+    out.push_str("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /FCSUBS+${f.name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${base + 2} 0 R /DW 1000 /W [\n")
+    out.push_bytes(widths.view_of())
+    out.push_str("] /CIDToGIDMap /Identity >>\nendobj\n")
+    pdf_start_obj(mut out, mut offsets, base + 2)
+    out.push_str("<< /Type /FontDescriptor /FontName /FCSUBS+${f.name} /Flags 4 /FontBBox [0 -250 1000 1000] /ItalicAngle 0 /Ascent 900 /Descent -250 /CapHeight 700 /StemV 80 /FontFile2 ${base + 3} 0 R >>\nendobj\n")
+    pdf_start_obj(mut out, mut offsets, base + 3)
+    let program = pdf_font_subset(f)
+    let z = std.compress.deflate.deflate_zlib(program.view_of())
+    out.push_str("<< /Length ${z.len()} /Length1 ${program.len()} /Filter /FlateDecode >>\nstream\n")
+    out.push_bytes(z.view_of())
+    out.push_str("\nendstream\nendobj\n")
+    pdf_start_obj(mut out, mut offsets, base + 4)
+    let cmap = pdf_font_tounicode(f)
+    out.push_str("<< /Length ${cmap.len()} >>\nstream\n")
+    out.push_bytes(cmap.view_of())
+    out.push_str("\nendstream\nendobj\n")
+}
+
+/// Assembles the PDF. Without embedded fonts the output is the same as before they existed: the
+/// objects after the pages are only written when there are fonts.
+fn build_pdf(pages: Vec<std.bytes.Bytes>, fonts: Vec<PdfFont>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let offsets: Vec<u64> = []
     let n_pages = pages.len()
-    let count: u64 = 4 + n_pages * 2
+    let n_fonts = fonts.len()
+    let count: u64 = 4 + n_pages * 2 + n_fonts * 5
+    let font_res = std.bytes.Bytes.new()
+    for k in 0..n_fonts {
+        font_res.push_str(" /F${k + 1} ${5 + 2 * n_pages + 5 * k} 0 R")
+    }
     out.push_str("%PDF-1.4\n")
 
     // 1: catalog
@@ -160,13 +253,19 @@ fn build_pdf(pages: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
         out.push_str(fmt_coord(PDF_PAGE_WIDTH_PT))
         out.push_byte(' ')
         out.push_str(fmt_coord(PDF_PAGE_HEIGHT_PT))
-        out.push_str("] /Resources << /Font << /Times-Roman 3 0 R >> >> /Contents ${content_id} 0 R >>\nendobj\n")
+        out.push_str("] /Resources << /Font << /Times-Roman 3 0 R")
+        out.push_bytes(font_res.view_of())
+        out.push_str(" >> >> /Contents ${content_id} 0 R >>\nendobj\n")
         // content stream object
         pdf_start_obj(mut out, mut offsets, content_id)
         let body = pages[i].view_of()
         out.push_str("<< /Length ${body.len()} >>\nstream\n")
         out.push_bytes(body)
         out.push_str("\nendstream\nendobj\n")
+    }
+
+    for k in 0..n_fonts {
+        pdf_write_font(mut out, mut offsets, fonts[k], 5 + 2 * n_pages + 5 * k)
     }
 
     let xref_at = out.len()
@@ -182,18 +281,156 @@ fn build_pdf(pages: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
     out
 }
 
+/// Index of the first font in `fonts` that covers `cp`, or `fonts.len()` when none does.
+fn font_pick(fonts: [PdfFont], cp: u32) -> u64 {
+    for i in 0..fonts.len() {
+        if pdf_font_glyph(fonts[i], cp) != 0 { return i }
+    }
+    fonts.len()
+}
+
+fn item_w(it: (u64, u64, u64)) -> u64 {
+    let (_, _, w) = it
+    w
+}
+
+/// Width test for the 160-point limit that the plain path applies (11 pt, thousandths of an em).
+fn rich_over(w: u64) -> bool {
+    w * 11 > 160000
+}
+
+/// The item for one visible character. A character that no font covers is drawn as '?' in the
+/// first font, and recorded as missing for the warning.
+fn rich_item(mut fonts: Vec<PdfFont>, mut missing: Vec<u32>, cp: u32) -> (u64, u64, u64) {
+    let idx = font_pick(fonts, cp)
+    if idx < fonts.len() {
+        let gid = pdf_font_glyph(fonts[idx], cp)
+        pdf_font_use(mut fonts[idx], gid, cp)
+        return (idx, gid, pdf_font_width(fonts[idx], gid))
+    }
+    if missing.len() < 1000 && !missing.contains(cp) { missing.push(cp) }
+    let q = pdf_font_glyph(fonts[0], 63)
+    pdf_font_use(mut fonts[0], q, 63)
+    (0, q, pdf_font_width(fonts[0], q))
+}
+
+/// Wraps one line of text into rows of items. Words wrap as on the plain path; a word wider than
+/// the limit is split between characters, which is how CJK text without spaces wraps.
+fn rich_wrap_line(text: str, ls: u64, le: u64, mut fonts: Vec<PdfFont>, mut missing: Vec<u32>) -> Vec<Vec<(u64, u64, u64)>> {
+    let rows: Vec<Vec<(u64, u64, u64)>> = []
+    let cur: Vec<(u64, u64, u64)> = []
+    let cur_w: u64 = 0
+    let space = rich_item(mut fonts, mut missing, 32)
+    let space_w = item_w(space)
+    let words = doc_word_spans(text, ls, le)
+    for wi in 0..words.len() {
+        let (ws, we) = words[wi]
+        let word: Vec<(u64, u64, u64)> = []
+        let i = ws
+        while i < we {
+            let (cp, l) = doc_char_at(text, i)
+            if is_visible_scalar(cp) {
+                word.push(rich_item(mut fonts, mut missing, cp))
+            }
+            i += l
+        }
+        let word_w: u64 = 0
+        for k in 0..word.len() {
+            word_w += item_w(word[k])
+        }
+        if cur.len() > 0 && rich_over(cur_w + space_w + word_w) {
+            rows.push(std.mem.take(mut cur))
+            cur_w = 0
+        }
+        if rich_over(word_w) {
+            for k in 0..word.len() {
+                if cur.len() > 0 && rich_over(cur_w + item_w(word[k])) {
+                    rows.push(std.mem.take(mut cur))
+                    cur_w = 0
+                }
+                cur.push(word[k])
+                cur_w += item_w(word[k])
+            }
+        } else {
+            if cur.len() > 0 {
+                cur.push(space)
+                cur_w += space_w
+            }
+            for k in 0..word.len() {
+                cur.push(word[k])
+                cur_w += item_w(word[k])
+            }
+        }
+    }
+    if cur.len() > 0 { rows.push(cur.clone()) }
+    rows
+}
+
+/// Where the next piece of a long line ends: at most 64 KiB on, at a space if there is one.
+fn rich_piece_end(text: str, from: u64, le: u64) -> u64 {
+    if le - from <= 65536 { return le }
+    let end = from + 65536
+    let at = end
+    while at > from + 32768 {
+        if text.byte(at) == ' ' { return at }
+        at -= 1
+    }
+    while (text.byte(end) & 0xC0) == 0x80 { end -= 1 }
+    end
+}
+
+/// Writes a code point as at least four uppercase hex digits.
+fn push_code_point(mut s: std.bytes.Bytes, cp: u32) {
+    let started = false
+    for k in 0..6 {
+        let sh = (5 - k) * 4
+        let d = (cp.to_u64() >> sh) & 15
+        if d != 0 || started || sh < 16 {
+            started = true
+            s.push_byte(std.enc.hex_digit_upper(d))
+        }
+    }
+}
+
+fn missing_warning(missing: [u32]) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("Characters that no installed font covers were drawn as '?': ")
+    let shown: u64 = if missing.len() < 12 { missing.len() } else { 12 }
+    for i in 0..shown {
+        if i > 0 { s.push_str(", ") }
+        s.push_str("U+")
+        push_code_point(mut s, missing[i])
+    }
+    if missing.len() > shown {
+        // The list stops growing at 1000 entries.
+        let at_least = if missing.len() >= 1000 { "at least " } else { "" }
+        s.push_str(" and ${at_least}${missing.len() - shown} more")
+    }
+    s.to_str() ?? ""
+}
+
 /// Writes `text`'s lines `lines` (byte spans in `text`) as a PDF, matching the
-/// original `write_text_to_pdf` wrapping, pagination and coordinates.
+/// original `write_text_to_pdf` wrapping, pagination and coordinates. Answers warnings: characters
+/// that no installed font covers, and scripts that are drawn without shaping.
 pub fn pdf_write(
     output: str,
     text: str,
     lines: Vec<(u64, u64)>,
     verbose: bool,
-) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let pages: Vec<std.bytes.Bytes> = []
     pages.push(std.bytes.Bytes.new())
     let current_y: f64 = PDF_TOP_MM
     let total_content: u64 = 0
+    let warnings: Vec<str> = []
+    let fonts: Vec<PdfFont> = []
+    let missing: Vec<u32> = []
+    if line_needs_fonts(text, 0, text.len()) {
+        pdf_font_load_all(mut fonts)
+        if fonts.len() == 0 {
+            warnings.push("No installed font could be embedded, so characters outside WinAnsi print as '?'.")
+        }
+    }
 
     for li in 0..lines.len() {
         let (ls, le) = lines[li]
@@ -205,6 +442,28 @@ pub fn pdf_write(
             }
             if pages.len() * 1024 > MAX_OUTPUT_BYTES {
                 fail file_converter.convert_error("Output is too large")
+            }
+            continue
+        }
+        if fonts.len() > 0 && line_needs_fonts(text, ls, le) {
+            // A very long line is wrapped in pieces, so the size limit applies before
+            // the whole line is held as glyphs.
+            let from = ls
+            while from < le {
+                let to = rich_piece_end(text, from, le)
+                let rows = rich_wrap_line(text, from, to, mut fonts, mut missing)
+                for ri in 0..rows.len() {
+                    if current_y < PDF_BOTTOM_MM {
+                        pages.push(std.bytes.Bytes.new())
+                        current_y = PDF_TOP_MM
+                    }
+                    total_content += pdf_emit_rich_line(mut pages[pages.len() - 1], rows[ri].view_of(), current_y)
+                    current_y -= PDF_LINE_STEP_MM
+                }
+                if total_content + pages.len() * 1024 > MAX_OUTPUT_BYTES {
+                    fail file_converter.convert_error("Output is too large")
+                }
+                from = to
             }
             continue
         }
@@ -244,7 +503,14 @@ pub fn pdf_write(
         }
     }
 
-    let pdf = build_pdf(pages)
+    if missing.len() > 0 {
+        warnings.push(missing_warning(missing.view_of()))
+    }
+    if fonts.len() > 0 && has_complex_script(text) {
+        warnings.push("Complex scripts (such as Arabic, Hebrew, Indic or Thai) are drawn without shaping: letters are not joined, marks are not combined, and right-to-left text runs left to right.")
+    }
+    let pdf = build_pdf(pages, fonts)
     doc_write_bytes(output, pdf)?
     file_converter.note(verbose, "Generated PDF: ${output}")
+    warnings
 }

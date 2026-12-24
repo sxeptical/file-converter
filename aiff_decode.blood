@@ -85,7 +85,7 @@ priv fn parse_aiff_comm(
 }
 
 /// Decodes an AIFF or AIFF-C container with signed PCM, sowt, IEEE float, A-law or mu-law data.
-pub fn aiff_decode(data: [u8]) -> file_converter.Audio fails { file_converter.ConvertError } {
+pub fn aiff_decode(data: [u8], mut out: WavSink) needs { std.sys.Fs } fails { file_converter.ConvertError } {
     if !tag_is(data, 0u64, b"FORM") {
         fail audio_err("unsupported feature: core (probe): no suitable format reader found")
     }
@@ -165,7 +165,7 @@ pub fn aiff_decode(data: [u8]) -> file_converter.Audio fails { file_converter.Co
     if total > file_converter.MAX_AUDIO_SAMPLES {
         fail audio_err("decoded audio exceeds the sample limit")
     }
-    let samples: Vec<f32> = Vec.with_capacity<f32>(total)
+    out.begin(fmt.rate, fmt.channels)?
     let at: u64 = 0u64
     while at < total {
         let p: u64 = audio_start + at * bps
@@ -192,8 +192,7 @@ pub fn aiff_decode(data: [u8]) -> file_converter.Audio fails { file_converter.Co
         } else {
             scale_signed_bits(ulaw_to_i16(data[p]).to_i32(), 16u8)
         }
-        samples.push(v)
+        out.push(v)?
         at += 1u64
     }
-    file_converter.Audio { samples, rate: fmt.rate, channels: fmt.channels }
 }

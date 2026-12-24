@@ -31,17 +31,17 @@ priv fn ogg_flac_stream(packets: [Vec<u8>]) -> Vec<u8> fails { file_converter.Co
     out
 }
 
-/// Decodes an Ogg container holding Vorbis or FLAC audio.
+/// Decodes an Ogg container holding Vorbis or FLAC audio into `out`, and returns the
+/// warnings of the decoder that wrote it.
 ///
 /// Implements the Ogg page layer (RFC 3533) and Vorbis I decoding from the
 /// Xiph specifications. Other codecs (Opus, Speex, Theora) are rejected with a
 /// clear message. Multiplexed Ogg groups select their Vorbis
 /// stream; chained links with matching sample rate and channel count are
 /// concatenated.
-pub fn decode_ogg(data: [u8]) -> file_converter.Audio fails { file_converter.ConvertError } {
+pub fn decode_ogg(data: [u8], mut out: file_converter.audio.WavSink) -> Vec<str> needs { std.sys.Fs } fails { file_converter.ConvertError } {
     let demux = vb_demux_ogg(data)?
     let streams = demux.streams
-    let samples: Vec<f32> = []
     let rate: u32 = 0u32
     let channels: u32 = 0u32
     let have_audio: bool = false
@@ -69,7 +69,7 @@ pub fn decode_ogg(data: [u8]) -> file_converter.Audio fails { file_converter.Con
                     for n in 0..streams.len() {
                         if streams[n].codec == 3u8 {
                             let native = ogg_flac_stream(streams[n].packets.view_of())?
-                            return file_converter.audio.flac_input_decode(native.view_of())?
+                            return file_converter.audio.flac_input_decode(native.view_of(), mut out)?
                         }
                     }
                 }
@@ -80,29 +80,23 @@ pub fn decode_ogg(data: [u8]) -> file_converter.Audio fails { file_converter.Con
                 "Ogg Vorbis: multiple multiplexed Vorbis streams in one link are not supported",
             )
         } else {
-            let audio = vb_decode_stream(streams[vorbis_idx].packets.view_of())?
+            let (link_rate, link_channels) = vb_stream_format(streams[vorbis_idx].packets.view_of())?
             if !have_audio {
-                rate = audio.rate
-                channels = audio.channels
+                out.begin(link_rate, link_channels)?
+                rate = link_rate
+                channels = link_channels
                 have_audio = true
-            } else if audio.rate != rate || audio.channels != channels {
+            } else if link_rate != rate || link_channels != channels {
                 fail file_converter.convert_error(
                     "Ogg Vorbis: chained links have different sample rates or channel counts",
                 )
             }
-            if audio.samples.len() > file_converter.MAX_AUDIO_SAMPLES - samples.len() {
-                fail file_converter.convert_error("decoded audio exceeds the sample limit")
-            }
-            let k: u64 = 0u64
-            while k < audio.samples.len() {
-                samples.push(audio.samples[k])
-                k += 1u64
-            }
+            vb_decode_stream(streams[vorbis_idx].packets.view_of(), mut out)?
         }
         link += 1u64
     }
     if !have_audio {
         fail file_converter.convert_error("Ogg stream contains no Vorbis audio stream")
     }
-    file_converter.Audio { samples, rate, channels }
+    []
 }

@@ -6,23 +6,41 @@ const TINY_WAV: [u8; 48] = b"RIFF\x28\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x0
 /// A mono 16-bit 8 kHz AIFF file holding the same two samples.
 const TINY_AIFF: [u8; 58] = b"FORM\x00\x00\x00\x32AIFFCOMM\x00\x00\x00\x12\x00\x01\x00\x00\x00\x02\x00\x10\x40\x0b\xfa\x00\x00\x00\x00\x00\x00\x00SSND\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00"
 
-/// Encodes decoded audio as a complete 16-bit PCM WAV byte vector.
-pub fn wav_encode(audio: file_converter.Audio) -> Vec<u8> fails { file_converter.ConvertError } {
-    let header = build_wav_header(audio.rate, audio.channels, audio.samples.len())?
-    let total: u64 = header.len() + audio.samples.len() * 2u64
-    let out = std.bytes.Bytes.with_capacity(total)
-    out.push_bytes(header.view_of())
-    let i: u64 = 0u64
-    while i < audio.samples.len() {
-        out.push_u16_le(sample_to_i16(audio.samples[i]).to_u16())
-        i += 1u64
+/// Decodes `data` in memory, streaming it through the same sink the converter uses, and
+/// returns the WAV bytes written together with the decoder's warnings.
+pub fn decode_to_wav(data: [u8], from: file_converter.Format) -> (Vec<u8>, Vec<str>) fails { file_converter.ConvertError } {
+    provide { std.sys.MemFs } {
+        let sink = WavSink.open("/out.wav")?
+        let warnings: Vec<str> = []
+        let failure: Option<str> = .None
+        try {
+            warnings = decode_audio_bytes(data, from, mut sink)?
+        } catch {
+            file_converter.ConvertError { message } => { failure = .Some(message.clone()) }
+        }
+        let finish_failure: Option<str> = .None
+        if failure is .None {
+            try {
+                let _count = WavSink.finish(mut sink)?
+            } catch {
+                file_converter.ConvertError { message } => { finish_failure = .Some(message.clone()) }
+            }
+        }
+        WavSink.close(move sink)
+        if failure is .Some(message) { fail file_converter.convert_error(message) }
+        if finish_failure is .Some(message) { fail file_converter.convert_error(message) }
+        let wav = try {
+            std.sys.Fs.read("/out.wav")?
+        } catch {
+            std.sys.IoError { .. } => fail file_converter.convert_error("the in-memory WAV could not be read"),
+        }
+        (wav, warnings)
     }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 fn refuses(data: [u8]) -> bool {
     try {
-        let _ = decode_audio_bytes(data, .Wav)?
+        let _ = decode_to_wav(data, .Wav)?
         false
     } catch {
         file_converter.ConvertError { .. } => true
@@ -30,19 +48,17 @@ fn refuses(data: [u8]) -> bool {
 }
 
 test "decodes WAV and writes the same bytes back" {
-    let audio = decode_audio_bytes(TINY_WAV, .Wav)?
-    assert audio.rate == 8000 && audio.channels == 1 && audio.samples.len() == 2
-    assert audio.samples[1] == 0.5
-    let out = wav_encode(audio)?
+    let (out, warnings) = decode_to_wav(TINY_WAV, .Wav)?
+    assert warnings.len() == 0
     assert out.len() == 48
     // Scaling by 32767 and truncating turns 16384 into 16383, as the original does.
     assert out[46] == 0xFF && out[47] == 0x3F
 }
 
 test "decodes AIFF" {
-    let audio = decode_audio_bytes(TINY_AIFF, .Aiff)?
-    assert audio.rate == 8000 && audio.channels == 1 && audio.samples.len() == 2
-    assert audio.samples[1] == 0.5
+    let (out, _) = decode_to_wav(TINY_AIFF, .Aiff)?
+    assert out.len() == 48
+    assert out[46] == 0xFF && out[47] == 0x3F
 }
 
 test "AIFF decoding ignores trailing chunks after SSND" {
@@ -51,14 +67,14 @@ test "AIFF decoding ignores trailing chunks after SSND" {
     // Increase FORM size by 12 bytes for the trailing ANNO chunk.
     data[7] = 0x3Eu8
     for b in b"ANNO\x00\x00\x00\x04test" { data.push(b) }
-    let audio = decode_audio_bytes(data.view_of(), .Aiff)?
-    assert audio.samples.len() == 2
+    let (out, _) = decode_to_wav(data.view_of(), .Aiff)?
+    assert out.len() == 48
 }
 
 test "non-WAV audio output error does not mention Rust" {
     provide { std.sys.Host } {
         let msg = try {
-            convert_audio("in.mp3", "out.flac", .Mp3, .Flac, false)?
+            let _ = convert_audio("in.mp3", "out.flac", .Mp3, .Flac, false)?
             ""
         } catch {
             file_converter.ConvertError { message } => message
@@ -72,8 +88,38 @@ test "skips a leading ID3v2 tag" {
     let data: Vec<u8> = []
     for b in b"ID3\x04\x00\x00\x00\x00\x00\x02\x00\x00" { data.push(b) }
     for b in TINY_WAV { data.push(b) }
-    let audio = decode_audio_bytes(data.view_of(), .Wav)?
-    assert audio.samples.len() == 2
+    let (out, _) = decode_to_wav(data.view_of(), .Wav)?
+    assert out.len() == 48
+}
+
+test "a stream longer than one write is written with the final sizes" {
+    // 100,000 mono samples: more than one 64 KiB flush, so the header is rewritten at the end.
+    let n: u64 = 100000u64
+    let data: Vec<u8> = []
+    for b in b"RIFF" { data.push(b) }
+    data.push_u32_le((36u64 + n * 2u64).to_u32())
+    for b in b"WAVEfmt " { data.push(b) }
+    data.push_u32_le(16u32)
+    data.push_u16_le(1u16)
+    data.push_u16_le(1u16)
+    data.push_u32_le(8000u32)
+    data.push_u32_le(16000u32)
+    data.push_u16_le(2u16)
+    data.push_u16_le(16u16)
+    for b in b"data" { data.push(b) }
+    data.push_u32_le((n * 2u64).to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        data.push_u16_le(if i % 2u64 == 0u64 { 16384u16 } else { 0xc000u16 })
+        i += 1u64
+    }
+    let (out, _) = decode_to_wav(data.view_of(), .Wav)?
+    assert out.len() == 44 + n * 2u64
+    assert out[4] == data[4] && out[5] == data[5] && out[6] == data[6] && out[7] == data[7]
+    assert out[40] == data[40] && out[41] == data[41] && out[42] == data[42] && out[43] == data[43]
+    // The first sample is 16384 (written as 16383) and the second is -16384 (written as -16383).
+    assert out[44] == 0xFF && out[45] == 0x3F
+    assert out[46] == 0x01 && out[47] == 0xC0
 }
 
 test "malformed and truncated audio is an error" {
