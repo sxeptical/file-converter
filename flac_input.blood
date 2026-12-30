@@ -177,6 +177,7 @@ pub fn flac_input_decode(data: [u8], mut out: WavSink) -> Vec<str> needs { std.s
     let pos: u64 = first
     let tries: u64 = RESYNC_CANDIDATES
     while pos < audio_end && !(total != 0 && run.position >= total) {
+        file_converter.audio.WavSink.consumed(mut out, pos)
         if try_frame(mut dec, audio, pos, mut pcm, run.position) is .Some(frame) {
             accept_frame(mut run, mut out, pcm.view_of(), frame, bits)?
             pos = frame.end

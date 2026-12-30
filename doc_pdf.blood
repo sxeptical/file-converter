@@ -242,7 +242,7 @@ fn build_pdf(pages: Vec<std.bytes.Bytes>, fonts: Vec<PdfFont>) -> std.bytes.Byte
 
     // 4: info
     pdf_start_obj(mut out, mut offsets, 4)
-    out.push_str("<< /Title (Converted Document) /Producer (file-convert) >>\nendobj\n")
+    out.push_str("<< /Title (Converted Document) /Producer (bloodtype) >>\nendobj\n")
 
     for i in 0..n_pages {
         let page_id = 5 + 2 * i
@@ -417,6 +417,7 @@ pub fn pdf_write(
     text: str,
     lines: Vec<(u64, u64)>,
     verbose: bool,
+    job: file_converter.Job,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let pages: Vec<std.bytes.Bytes> = []
     pages.push(std.bytes.Bytes.new())
@@ -433,6 +434,7 @@ pub fn pdf_write(
     }
 
     for li in 0..lines.len() {
+        job.checkpoint()?
         let (ls, le) = lines[li]
         if doc_is_blank(text, ls, le) {
             current_y -= PDF_BLANK_STEP_MM
@@ -470,6 +472,7 @@ pub fn pdf_write(
         let words = doc_word_spans(text, ls, le)
         let cur = std.bytes.Bytes.new()
         for wi in 0..words.len() {
+            job.checkpoint()?
             let (ws, we) = words[wi]
             let test_len: u64 = cur.len() + (if cur.len() == 0 { 0 } else { 1 }) + (we - ws)
             let approx_width = test_len.to_f64() * 11.0 * 0.28
@@ -509,6 +512,7 @@ pub fn pdf_write(
     if fonts.len() > 0 && has_complex_script(text) {
         warnings.push("Complex scripts (such as Arabic, Hebrew, Indic or Thai) are drawn without shaping: letters are not joined, marks are not combined, and right-to-left text runs left to right.")
     }
+    job.checkpoint()?
     let pdf = build_pdf(pages, fonts)
     doc_write_bytes(output, pdf)?
     file_converter.note(verbose, "Generated PDF: ${output}")

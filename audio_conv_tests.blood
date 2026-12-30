@@ -10,7 +10,9 @@ const TINY_AIFF: [u8; 58] = b"FORM\x00\x00\x00\x32AIFFCOMM\x00\x00\x00\x12\x00\x
 /// returns the WAV bytes written together with the decoder's warnings.
 pub fn decode_to_wav(data: [u8], from: file_converter.Format) -> (Vec<u8>, Vec<str>) fails { file_converter.ConvertError } {
     provide { std.sys.MemFs } {
-        let sink = WavSink.open("/out.wav")?
+        let job = file_converter.Job.new()
+        defer file_converter.Job.release(move job)
+        let sink = WavSink.open("/out.wav", job)?
         let warnings: Vec<str> = []
         let failure: Option<str> = .None
         try {
@@ -73,8 +75,10 @@ test "AIFF decoding ignores trailing chunks after SSND" {
 
 test "non-WAV audio output error does not mention Rust" {
     provide { std.sys.Host } {
+        let job = file_converter.Job.new()
+        defer file_converter.Job.release(move job)
         let msg = try {
-            let _ = convert_audio("in.mp3", "out.flac", .Mp3, .Flac, false)?
+            let _ = convert_audio("in.mp3", "out.flac", .Mp3, .Flac, false, job)?
             ""
         } catch {
             file_converter.ConvertError { message } => message
@@ -129,4 +133,91 @@ test "malformed and truncated audio is an error" {
     assert refuses(b"fLaC\x00\x00")
     assert refuses(b"ID3\x04\x00\x00\x7f\x7f\x7f\x7f")
     assert refuses(b"")
+}
+
+test "a genuine failure is reported as itself, even when a stop was asked for" {
+    assert audio_failure_text("in.mp3", "malformed stream: mp3: bad header", .None) == "Failed to probe audio format: in.mp3: malformed stream: mp3: bad header"
+    assert audio_failure_text("in.mp3", file_converter.CANCELLED, .None) == file_converter.CANCELLED
+    assert audio_failure_text("in.mp3", "malformed stream", .Some("Failed to write audio sample: ENOSPC")) == "Failed to write audio sample: ENOSPC"
+}
+
+test "IMA ADPCM audio reports progress as the PCM formats do" {
+    provide { std.sys.MemFs } {
+        let blocks: u64 = 4000u64
+        let data: Vec<u8> = []
+        for b in b"RIFF" { data.push(b) }
+        data.push_u32_le((4u64 + 28u64 + 8u64 + blocks * 8u64).to_u32())
+        for b in b"WAVEfmt " { data.push(b) }
+        data.push_u32_le(20u32)
+        data.push_u16_le(0x11u16)
+        data.push_u16_le(1u16)
+        data.push_u32_le(8000u32)
+        data.push_u32_le(4000u32)
+        data.push_u16_le(8u16)
+        data.push_u16_le(4u16)
+        data.push_u16_le(2u16)
+        data.push_u16_le(9u16)
+        for b in b"data" { data.push(b) }
+        data.push_u32_le((blocks * 8u64).to_u32())
+        for _ in 0..blocks {
+            data.push_u16_le(0u16)
+            data.push(0u8)
+            data.push(0u8)
+            for _ in 0..4 { data.push(0u8) }
+        }
+        let job = file_converter.Job.new()
+        defer file_converter.Job.release(move job)
+        let sink = WavSink.open("/ima.wav", job)?
+        WavSink.expect_input(mut sink, data.len())
+        let decoded = try {
+            wav_decode(data.view_of(), mut sink)?
+            WavSink.finish(mut sink)?
+        } catch {
+            file_converter.ConvertError { .. } => 0u64,
+        }
+        assert decoded > 0u64
+        WavSink.close(move sink)
+        let p = job.progress() ?? 0u32
+        assert p > 0u32 && p < 1000u32
+    }
+}
+
+test "audio progress is measured input and stays below 100% until commit" {
+    provide { std.sys.MemFs } {
+        let n: u64 = 100000u64
+        let data: Vec<u8> = []
+        for b in b"RIFF" { data.push(b) }
+        data.push_u32_le((36u64 + n * 2u64).to_u32())
+        for b in b"WAVEfmt " { data.push(b) }
+        data.push_u32_le(16u32)
+        data.push_u16_le(1u16)
+        data.push_u16_le(1u16)
+        data.push_u32_le(8000u32)
+        data.push_u32_le(16000u32)
+        data.push_u16_le(2u16)
+        data.push_u16_le(16u16)
+        for b in b"data" { data.push(b) }
+        data.push_u32_le((n * 2u64).to_u32())
+        for i in 0..n { data.push_u16_le((i % 256u64).to_u16()) }
+        let job = file_converter.Job.new()
+        defer file_converter.Job.release(move job)
+        let sink = WavSink.open("/progress.wav", job)?
+        WavSink.expect_input(mut sink, data.len())
+        let decoded = try {
+            wav_decode(data.view_of(), mut sink)?
+            WavSink.finish(mut sink)?
+        } catch {
+            file_converter.ConvertError { .. } => 0u64,
+        }
+        assert decoded == n
+        let committed = try {
+            WavSink.commit(move sink)?
+            true
+        } catch {
+            file_converter.ConvertError { .. } => false,
+        }
+        assert committed
+        let p = job.progress() ?? 0u32
+        assert p >= 900u32 && p < 1000u32
+    }
 }

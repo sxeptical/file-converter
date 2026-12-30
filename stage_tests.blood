@@ -112,3 +112,221 @@ test "the staging name ends like the requested name, not the link target" {
         assert entries(tmp.path())? == 1
     }
 }
+
+/// Creates a FIFO at `path` with the system `mkfifo`. Nothing ever opens it in these tests: a FIFO
+/// open waits for a reader, so the tests only look at what the path is.
+fn make_fifo(path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/mkfifo")
+    std.sys.arg(mut cmd, path)
+    let made = std.sys.run_bytes(cmd, 4096u64)?
+    assert made.status == std.sys.Exit.Code { code: 0u8 }
+}
+
+test "a pipe, device or other special output is written in place; a regular or new one is staged" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-direct")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fifo = tmp.join("pipe.json")?
+        let regular = tmp.join("plain.json")?
+        let fresh = tmp.join("new.json")?
+        make_fifo(fifo)?
+        std.sys.write_text(regular, "x")?
+        assert file_converter.direct_output(fifo)
+        assert file_converter.direct_output("/dev/null")
+        assert !file_converter.direct_output(regular)
+        assert !file_converter.direct_output(fresh)
+        assert file_converter.unsupported_output_message(fifo).is_some()
+        assert file_converter.unsupported_output_message(regular).is_none()
+    }
+}
+
+test "a staging name is this process's prefix, digits, a tilde and exactly the staged leaf" {
+    assert file_converter.is_own_staged_name(".fc-tmp.7.12~out.json", 7u32, "out.json")
+    assert !file_converter.is_own_staged_name(".fc-tmp.7.notes", 7u32, "out.json")
+    assert !file_converter.is_own_staged_name(".fc-tmp.7.~out.json", 7u32, "out.json")
+    assert !file_converter.is_own_staged_name(".fc-tmp.7.12out.json", 7u32, "out.json")
+    assert !file_converter.is_own_staged_name(".fc-tmp.7.12~out.json.bak", 7u32, "out.json")
+    assert !file_converter.is_own_staged_name(".fc-tmp.7.12~other.json", 7u32, "out.json")
+    assert !file_converter.is_own_staged_name(".fc-tmp.70.12~out.json", 7u32, "out.json")
+    assert !file_converter.is_own_staged_name("out.json", 7u32, "out.json")
+}
+
+test "a forced stop removes only this process's regular staging files, never a lookalike or the output" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-own")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pid = std.sys.Process.pid()
+        let out = tmp.join("out.json")?
+        std.sys.write_text(out, "keep")?
+        let mine = tmp.join(".fc-tmp.${pid}.9~out.json")?
+        let theirs = tmp.join(".fc-tmp.${pid.to_u64() + 1u64}.9~out.json")?
+        let notes = tmp.join(".fc-tmp.${pid}.notes")?
+        let suffixed = tmp.join(".fc-tmp.${pid}.9~out.json.bak")?
+        let other_leaf = tmp.join(".fc-tmp.${pid}.9~other.json")?
+        let folder = tmp.join(".fc-tmp.${pid}.8~out.json")?
+        std.sys.write_text(mine, "x")?
+        std.sys.write_text(theirs, "x")?
+        std.sys.write_text(notes, "x")?
+        std.sys.write_text(suffixed, "x")?
+        std.sys.write_text(other_leaf, "x")?
+        std.sys.Fs.make_dir_all(folder)?
+        file_converter.discard_own_temps(out, pid)
+        assert !std.sys.Fs.exists(mine)?
+        assert std.sys.Fs.exists(theirs)?
+        assert std.sys.Fs.exists(notes)?
+        assert std.sys.Fs.exists(suffixed)?
+        assert std.sys.Fs.exists(other_leaf)?
+        assert std.sys.Fs.exists(folder)?
+        assert std.sys.Fs.read_text(out)? == "keep"
+        // An output whose own name starts with the staging prefix is never removed.
+        let named = tmp.join(".fc-tmp.${pid}.9~named")?
+        std.sys.write_text(named, "keep")?
+        file_converter.discard_own_temps(named, pid)
+        assert std.sys.Fs.read_text(named)? == "keep"
+    }
+}
+
+fn keep_attempt(input: str, output: str, from: Format, to: Format) -> (str, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let job = Job.new()
+    let placed: str = ""
+    let failure: str = ""
+    let options = ConvertOptions { keep_existing: true }
+    try {
+        let (_warnings, placed_path) = convert_with_result(input, output, from, to, options, job)?
+        placed = placed_path
+    } catch {
+        ConvertError { message } => { failure = message.clone() }
+    }
+    job.release()
+    (placed, failure)
+}
+
+test "keep-existing keeps a file that appears before commit and saves beside it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage-keep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let data = tmp.join("data.csv")?
+        let out = tmp.join("out.json")?
+        std.sys.write_text(data.clone(), "a,b\n1,2\n")?
+        std.sys.write_text(out.clone(), "precious")?
+        // Stage a finished conversion, then the output appears, then commit.
+        let staged = stage_output(out.clone())?
+        std.sys.write_text(staged.path.clone(), "finished")?
+        std.sys.write_text(out.clone(), "precious")?
+        let placed = commit_output_keep_existing(staged)?
+        assert placed == "${dir}/out 2.json"
+        assert text_of(out.clone()) == "precious"
+        assert text_of(placed.clone()) == "finished"
+        assert entries(dir)? == 3
+        // The same through a whole conversion.
+        let (placed2, failure2) = keep_attempt(data.clone(), out.clone(), .Csv, .Json)
+        assert failure2 == ""
+        assert placed2 == "${dir}/out 3.json"
+        assert text_of(out.clone()) == "precious"
+        assert text_of(placed2.clone()).contains("\"a\": 1")
+    }
+}
+
+test "keep-existing follows a dangling link and creates its target, and protects a linked file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let data = tmp.join("data.csv")?
+        std.sys.write_text(data.clone(), "a,b\n1,2\n")?
+        let real = tmp.join("real.json")?
+        let link = tmp.join("link.json")?
+        std.sys.Fs.symlink("real.json", link.clone())?
+        let (placed, failure) = keep_attempt(data.clone(), link.clone(), .Csv, .Json)
+        assert failure == ""
+        assert placed == real
+        assert std.sys.Fs.read_link(link.clone())? == "real.json"
+        assert text_of(real.clone()).contains("\"a\": 1")
+        // Now the target exists: a second keep-existing conversion must not replace it.
+        let (placed2, failure2) = keep_attempt(data.clone(), link.clone(), .Csv, .Json)
+        assert failure2 == ""
+        assert placed2 == "${dir}/real 2.json"
+        assert std.sys.Fs.read_link(link.clone())? == "real.json"
+        assert text_of(real.clone()).contains("\"a\": 1")
+    }
+}
+
+test "keep-existing never replaces a folder at the output path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage-dir")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = tmp.join("data.csv")?
+        std.sys.write_text(data.clone(), "a,b\n1,2\n")?
+        let folder = tmp.join("out.json")?
+        std.sys.Fs.make_dir_all(folder.clone())?
+        let (placed, failure) = keep_attempt(data.clone(), folder.clone(), .Csv, .Json)
+        assert placed == ""
+        assert failure == "Output is not a regular file: ${folder}"
+        assert file_converter.output_present(folder.clone())
+    }
+}
+
+test "keep-existing respects a case-insensitive filesystem" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let data = tmp.join("data.csv")?
+        std.sys.write_text(data.clone(), "a,b\n1,2\n")?
+        let lower = tmp.join("out.json")?
+        std.sys.write_text(lower.clone(), "precious")?
+        let upper = tmp.join("OUT.JSON")?
+        // Probe: on a case-sensitive filesystem the variant is a different file; skip then.
+        let probe = try std.sys.Fs.open(upper.clone(), .CreateNew)
+        match move probe {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                try {
+                    std.sys.Fs.remove(upper.clone())?
+                } catch {
+                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Warning: could not remove probe file: ${kind}")
+                }
+                return
+            }
+            .Err(_e) => {}
+        }
+        let (placed, failure) = keep_attempt(data.clone(), upper.clone(), .Csv, .Json)
+        assert failure == ""
+        assert placed == "${dir}/OUT 2.JSON"
+        assert text_of(lower.clone()) == "precious"
+    }
+}
+
+test "keep-existing handles a twenty-digit name without parsing it as a counter" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage-longnum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let data = tmp.join("data.csv")?
+        std.sys.write_text(data.clone(), "a,b\n1,2\n")?
+        let out = tmp.join("scan 20261230123456789012.json")?
+        std.sys.write_text(out.clone(), "precious")?
+        let (placed, failure) = keep_attempt(data.clone(), out.clone(), .Csv, .Json)
+        assert failure == ""
+        assert placed == "${dir}/scan 20261230123456789012 2.json"
+        assert text_of(out.clone()) == "precious"
+        assert text_of(placed.clone()).contains("\"a\": 1")
+    }
+}
+
+test "keep-existing results get normal new-file permissions, not the avoided file's" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-stage-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let data = tmp.join("data.csv")?
+        std.sys.write_text(data.clone(), "a,b\n1,2\n")?
+        let out = tmp.join("out.json")?
+        std.sys.write_text(out.clone(), "precious")?
+        set_mode(out.clone(), 0o600)?
+        let (placed, failure) = keep_attempt(data.clone(), out.clone(), .Csv, .Json)
+        assert failure == ""
+        assert (std.sys.Fs.stat(placed.clone())?.mode & 0o777) == 0o644
+        assert (std.sys.Fs.stat(out.clone())?.mode & 0o777) == 0o600
+    }
+}

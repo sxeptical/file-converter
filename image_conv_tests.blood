@@ -268,7 +268,9 @@ test "convert_image writes files and reports failures" {
         let input: str = td.join("in.png")?
         let output: str = td.join("out.bmp")?
         let _ = std.sys.Fs.write_atomic(input, png.view_of())?
-        convert_image(input, output, .Png, .Bmp, .None, true)?
+        let job = file_converter.Job.new()
+        defer file_converter.Job.release(move job)
+        convert_image(input, output, .Png, .Bmp, .None, true, job)?
         let written = std.sys.Fs.read_regular_bounded(output, 16_777_216u64)?
         let loaded = decode_image(written.view_of(), .Bmp)?
         assert loaded.image.w == w && loaded.image.h == h
@@ -278,9 +280,9 @@ test "convert_image writes files and reports failures" {
         let o90: str = td.join("q90.jpg")?
         let o100: str = td.join("q100.jpg")?
         let o200: str = td.join("q200.jpg")?
-        convert_image(input, o90, .Png, .Jpeg, .None, false)?
-        convert_image(input, o100, .Png, .Jpeg, .Some(100u8), false)?
-        convert_image(input, o200, .Png, .Jpeg, .Some(200u8), false)?
+        convert_image(input, o90, .Png, .Jpeg, .None, false, job)?
+        convert_image(input, o100, .Png, .Jpeg, .Some(100u8), false, job)?
+        convert_image(input, o200, .Png, .Jpeg, .Some(200u8), false, job)?
         let b90 = std.sys.Fs.read_regular_bounded(o90, 16_777_216u64)?
         let b100 = std.sys.Fs.read_regular_bounded(o100, 16_777_216u64)?
         let b200 = std.sys.Fs.read_regular_bounded(o200, 16_777_216u64)?
@@ -292,13 +294,13 @@ test "convert_image writes files and reports failures" {
 
         // Missing input and mismatched content produce ConvertError messages.
         let absent: str = td.join("absent.png")?
-        let missing = try { convert_image(absent, output, .Png, .Bmp, .None, false)?; "" } catch { file_converter.ConvertError { message } => message }
+        let missing = try { convert_image(absent, output, .Png, .Bmp, .None, false, job)?; "" } catch { file_converter.ConvertError { message } => message }
         assert missing.starts_with("Failed to read file")
         let bad_in: str = td.join("bad.png")?
         let _ = std.sys.Fs.write_atomic(bad_in, b"not an image at all")?
-        let bad = try { convert_image(bad_in, output, .Png, .Bmp, .None, false)?; "" } catch { file_converter.ConvertError { message } => message }
+        let bad = try { convert_image(bad_in, output, .Png, .Bmp, .None, false, job)?; "" } catch { file_converter.ConvertError { message } => message }
         assert bad.starts_with("Failed to open image")
-        let wrong = try { convert_image(input, output, .Jpeg, .Bmp, .None, false)?; "" } catch { file_converter.ConvertError { message } => message }
+        let wrong = try { convert_image(input, output, .Jpeg, .Bmp, .None, false, job)?; "" } catch { file_converter.ConvertError { message } => message }
         assert wrong.starts_with("Failed to open image")
     }
 }

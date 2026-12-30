@@ -182,15 +182,19 @@ pub fn convert_image(
     to: file_converter.Format,
     quality: Option<u8>,
     verbose: bool,
+    job: file_converter.Job,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     file_converter.note(verbose, "Reading image: ${input}")
+    job.checkpoint()?
     let bytes = file_converter.read_input(input)?
+    job.checkpoint()?
     let loaded = try {
         decode_image(bytes.view_of(), from)?
     } catch {
         file_converter.ConvertError { message } => fail file_converter.convert_error("Failed to open image: ${input}: ${message}")
     }
     file_converter.note(verbose, "Loaded ${loaded.image.w}x${loaded.image.h} image (${loaded.channels} channels)")
+    job.checkpoint()?
     let encoded: Vec<u8> = match to {
         .Jpeg => {
             let q: u8 = std.num.min<u8>(quality ?? 90u8, 100u8)
@@ -202,6 +206,7 @@ pub fn convert_image(
             encode_image(move loaded.image, to, 90u8)?
         }
     }
+    job.checkpoint()?
     file_converter.write_output(output, encoded.view_of())?
     file_converter.note(verbose, "Successfully wrote: ${output}")
 }

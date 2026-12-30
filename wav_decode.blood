@@ -170,6 +170,7 @@ priv fn decode_wav_linear(
     out.begin(fmt.rate, fmt.channels)?
     let at: u64 = 0u64
     while at < total {
+        file_converter.audio.WavSink.consumed(mut out, off + at * bps)
         let p: u64 = off + at * bps
         let v: f32 = if fmt.kind == 1u8 {
             if fmt.bits == 8u32 {
@@ -221,6 +222,7 @@ priv fn decode_wav_ms(
     out.begin(fmt.rate, fmt.channels)?
     let bi: u64 = 0u64
     while bi < blocks {
+        file_converter.audio.WavSink.consumed(mut out, off + bi * block_size)
         let base: u64 = off + bi * block_size
         let pred: [u32; 2] = [0u32, 0u32]
         let x1: [i32; 2] = [0i32, 0i32]
@@ -314,6 +316,7 @@ priv fn decode_wav_ima(
     out.begin(fmt.rate, fmt.channels)?
     let bi: u64 = 0u64
     while bi < blocks {
+        file_converter.audio.WavSink.consumed(mut out, off + bi * block_size)
         let base: u64 = off + bi * block_size
         let state: [i32; 2] = [0i32, 0i32]
         let index: [i32; 2] = [0i32, 0i32]

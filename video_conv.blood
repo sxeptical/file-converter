@@ -1,7 +1,17 @@
 namespace file_converter.video
 
-/// Longest stdout or stderr kept from ffmpeg.
+/// Longest stdout or stderr kept from the `-version` probe.
 const CAPTURE_LIMIT: u64 = 4_194_304
+
+/// How long one wait for ffmpeg lasts before the job is looked at again (100 ms).
+const POLL_NS: u64 = 100_000_000u64
+
+/// Quiet 100 ms waits ffmpeg gets after SIGTERM to stop before it is killed (20 = 2 s).
+const TERM_GRACE_TICKS: u64 = 20u64
+
+/// The first stderr bytes kept (the duration probe reads them) and the last ones kept (errors).
+const STDERR_HEAD_LIMIT: u64 = 65_536u64
+const STDERR_TAIL_LIMIT: u64 = 8_192u64
 
 /// Keeps ffmpeg from reading a path as an option (`-x`) or a protocol (`http:`).
 fn file_argument(path: str) -> str {
@@ -74,6 +84,20 @@ pub fn ffmpeg_args(input: str, output: str, to: file_converter.Format, crf: u32)
     }
     add(mut args, file_argument(output))
     args
+}
+
+/// `args` with ffmpeg's machine-readable progress on stdout, placed before the output file.
+fn with_progress(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = args.len()
+    for i in 0..n {
+        if i + 1 == n {
+            add(mut out, "-progress")
+            add(mut out, "pipe:1")
+        }
+        add(mut out, args[i].clone())
+    }
+    out
 }
 
 pub fn missing_ffmpeg_message() -> str {
@@ -155,14 +179,361 @@ pub fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// What one ffmpeg run left behind: its status (once reaped), whether a stop was asked for
+/// while it ran, and the bounded stderr kept from its start and its end.
+priv struct RunOutcome {
+    priv status: std.sys.Exit
+    priv cancelled: bool
+    priv clean: bool
+    priv head: Vec<u8>
+    priv tail: Vec<u8>
+}
+
+/// Progress read from ffmpeg's `-progress` lines against the input's duration. Only measured,
+/// increasing positions before the end are reported; a duration of `0` disables it.
+priv struct VideoProgress {
+    priv total_us: u64
+    priv done_us: u64
+    priv line: Vec<u8>
+    priv broken: bool
+}
+
+/// The longest `-progress` line kept; a longer one is skipped whole.
+const PROGRESS_LINE_LIMIT: u64 = 256u64
+
+/// Whether `hay` has `needle` at `at`.
+priv fn matches_at(hay: [u8], at: u64, needle: str) -> bool {
+    for k in 0..needle.len() {
+        if hay[at + k] != needle.byte(k) { return false }
+    }
+    true
+}
+
+/// Where `needle` first occurs in `hay`.
+priv fn index_of(hay: [u8], needle: str) -> Option<u64> {
+    let n = needle.len()
+    if hay.len() < n { return .None }
+    let last = hay.len() - n + 1
+    for i in 0..last {
+        if matches_at(hay, i, needle) { return .Some(i) }
+    }
+    .None
+}
+
+/// The decimal value of `text` (1 to 18 digits, nothing else), or `.None`.
+priv fn digits_value(text: [u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 18 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10 + (b - 48u8).to_u64()
+    }
+    .Some(value)
+}
+
+/// `s` as a clock field of at most nine digits, or `.None`.
+priv fn field_value(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 9 { return .None }
+    digits_value(std.bytes.of_str(s).view_of())
+}
+
+/// A `HH:MM:SS.ffffff` clock as microseconds, or `0` when it does not read as one.
+priv fn clock_us(text: str) -> u64 {
+    let parts = text.split(":")
+    if parts.len() != 3 { return 0 }
+    let secs_parts = parts[2].split(".")
+    if secs_parts.len() == 0 || secs_parts.len() > 2 { return 0 }
+    let h = field_value(parts[0]) ?? 100_000
+    let m = field_value(parts[1]) ?? 100
+    let s = field_value(secs_parts[0]) ?? 100
+    if h > 99_999 || m > 59 || s > 59 { return 0 }
+    let micros: u64 = 0
+    if secs_parts.len() == 2 {
+        let frac = secs_parts[1].clone()
+        if frac.len() > 6 { frac = frac[0..6].clone() }
+        let f = field_value(frac) ?? 0
+        if frac.len() == 0 { return 0 }
+        micros = f
+        for _ in frac.len()..6 { micros = micros * 10 }
+    }
+    ((h * 60 + m) * 60 + s) * 1_000_000 + micros
+}
+
+/// The duration ffmpeg printed as `Duration: HH:MM:SS.ff` in `head`, in microseconds, or `0`
+/// when it printed none (or `N/A`).
+priv fn duration_us(head: [u8]) -> u64 {
+    let key = "Duration: "
+    let .Some(at) = index_of(head, key) else { return 0 }
+    let start = at + key.len()
+    let end = start
+    while end < head.len() && ((head[end] >= 48u8 && head[end] <= 57u8) || head[end] == ':' || head[end] == '.') {
+        end += 1
+    }
+    clock_us(std.text.from_utf8_lossy(head[start..end]))
+}
+
+/// Takes one complete `-progress` line: `out_time_us=<microseconds>` moves the progress on
+/// when it is a new position before the end. Anything else (`N/A`, a sign, a non-number,
+/// `progress=`, a garbled line) changes nothing.
+priv fn take_line(mut p: VideoProgress, job: file_converter.Job) {
+    if p.broken { return }
+    let key = "out_time_us="
+    let value: Option<u64> = .None
+    if p.line.len() > key.len() && matches_at(p.line.view_of(), 0, key) {
+        value = digits_value(p.line.view_of()[key.len()..])
+    }
+    if value is .Some(v) && v > p.done_us && v < p.total_us {
+        p.done_us = v
+        job.set_progress(v, p.total_us)
+    }
+}
+
+/// Feeds stdout bytes from ffmpeg into the progress, a line at a time.
+priv fn feed_progress(mut p: VideoProgress, chunk: [u8], job: file_converter.Job) {
+    if p.total_us == 0 { return }
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        if b == '\n' {
+            take_line(mut p, job)
+            p.line.clear()
+            p.broken = false
+        } else if p.line.len() < PROGRESS_LINE_LIMIT {
+            p.line.push(b)
+        } else {
+            p.broken = true
+        }
+    }
+}
+
+/// Keeps stderr's first bytes up to the head limit and its last bytes in a bounded tail.
+priv fn keep_stderr(mut out: RunOutcome, chunk: [u8]) {
+    for i in 0..chunk.len() {
+        if out.head.len() < STDERR_HEAD_LIMIT { out.head.push(chunk[i]) }
+        out.tail.push(chunk[i])
+    }
+    if out.tail.len() > 2 * STDERR_TAIL_LIMIT {
+        let n = out.tail.len()
+        out.tail = out.tail.slice(n - STDERR_TAIL_LIMIT, n)
+    }
+}
+
+/// Sends `sig` to the ffmpeg child while it is unreaped (its pid reads `0` once reaped).
+priv fn signal_child(c: std.sys.IoChild, sig: i32) needs { std.sys.Process } fails { file_converter.ConvertError } {
+    let pid = c.pid()
+    if pid > 0u32 {
+        try {
+            std.sys.Process.kill(pid.to_u64(), sig)?
+        } catch {
+            // ESRCH: ffmpeg has exited since it was last looked at, which is what a stop wants.
+            std.os.Errno { code } => if code != std.os.ESRCH {
+                fail file_converter.convert_error("Failed to stop ffmpeg")
+            },
+        }
+    }
+}
+
+/// One read of stdout (`ns` 0 polls once). `.None` when nothing came in time, `Some(0)` at EOF.
+priv fn read_stdout(mut c: std.sys.IoChild, mut chunk: std.bytes.Bytes, ns: u64) -> Option<u64> fails { file_converter.ConvertError } {
+    try {
+        .Some(c.read_stdout_within(mut chunk, ns)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            std.sys.IoKind.TimedOut => .None,
+            _ => fail file_converter.convert_error("Failed to run ffmpeg"),
+        }
+    }
+}
+
+/// One read of stderr, as `read_stdout`.
+priv fn read_stderr(mut c: std.sys.IoChild, mut chunk: std.bytes.Bytes, ns: u64) -> Option<u64> fails { file_converter.ConvertError } {
+    try {
+        .Some(c.read_stderr_within(mut chunk, ns)?)
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            std.sys.IoKind.TimedOut => .None,
+            _ => fail file_converter.convert_error("Failed to run ffmpeg"),
+        }
+    }
+}
+
+/// Waits for ffmpeg to exit while reading its output so it never blocks on a full pipe. Each
+/// loop tick makes one wait of up to 100 ms; a wait that times out (a "quiet" tick) took at least
+/// 100 ms, so after `TERM_GRACE_TICKS` of them, 2 s has passed since a stop was asked for: then
+/// ffmpeg gets SIGKILL. The exit is looked for on every tick, so a grandchild that keeps the
+/// pipes open cannot hold the loop. Returns with the child exited and its status in `out`;
+/// `out.clean` says whether both pipes reached EOF (then `close_exit` drains and reaps).
+priv fn drive(mut c: std.sys.IoChild, mut progress: VideoProgress, mut out: RunOutcome, job: file_converter.Job) needs { std.sys.Process } fails { file_converter.ConvertError } {
+    let out_open = true
+    let err_open = true
+    let term_sent = false
+    let kill_sent = false
+    let quiet_ticks: u64 = 0
+    loop {
+        if !term_sent && job.is_cancelled() {
+            out.cancelled = true
+            term_sent = true
+            quiet_ticks = 0
+            signal_child(c, std.os.SIGTERM)?
+        }
+        if term_sent && !kill_sent && quiet_ticks >= TERM_GRACE_TICKS {
+            kill_sent = true
+            signal_child(c, std.sys.SIGKILL)?
+        }
+        // stdout waits up to 100 ms, or stderr does when stdout is closed; the other is polled.
+        let waited = false
+        if out_open {
+            let chunk = std.bytes.Bytes.new()
+            waited = true
+            match read_stdout(mut c, mut chunk, POLL_NS)? {
+                .None => quiet_ticks += 1,
+                .Some(n) => if n == 0 {
+                    out_open = false
+                } else {
+                    feed_progress(mut progress, chunk.view_of(), job)
+                },
+            }
+        }
+        if err_open {
+            let chunk = std.bytes.Bytes.new()
+            let wait: u64 = if waited { 0u64 } else { POLL_NS }
+            match read_stderr(mut c, mut chunk, wait)? {
+                .None => if !waited { quiet_ticks += 1 },
+                .Some(n) => if n == 0 {
+                    err_open = false
+                } else {
+                    keep_stderr(mut out, chunk.view_of())
+                },
+            }
+        }
+        if out_open || err_open {
+            match try_exit(mut c)? {
+                .Some(e) => {
+                    out.status = e
+                    out.clean = false
+                    return
+                }
+                .None => (),
+            }
+        } else {
+            match wait_exit(mut c)? {
+                .Some(e) => {
+                    out.status = e
+                    out.clean = true
+                    return
+                }
+                .None => quiet_ticks += 1,
+            }
+        }
+    }
+}
+
+/// The exit status if ffmpeg has exited, without waiting.
+priv fn try_exit(mut c: std.sys.IoChild) -> Option<std.sys.Exit> fails { file_converter.ConvertError } {
+    try {
+        c.try_wait()?
+    } catch {
+        std.sys.IoError { .. } => fail file_converter.convert_error("Failed to run ffmpeg"),
+    }
+}
+
+/// The exit status once ffmpeg exits, or `.None` after about 100 ms.
+priv fn wait_exit(mut c: std.sys.IoChild) -> Option<std.sys.Exit> fails { file_converter.ConvertError } {
+    try {
+        c.wait_within(POLL_NS)?
+    } catch {
+        std.sys.IoError { .. } => fail file_converter.convert_error("Failed to run ffmpeg"),
+    }
+}
+
+/// Runs ffmpeg with `args` as a child. When a signal watcher stops the job, the child gets its
+/// own process group, so that a terminal's Ctrl+C reaches the converter and not ffmpeg directly.
+/// Otherwise the child stays in this process's group, as a plain child does, and only ffmpeg
+/// itself is signalled. The child is reaped on every path. With its own group, the group is also
+/// killed when ffmpeg leaves a process behind that still holds its pipes.
+priv fn run_ffmpeg(program: str, args: Vec<str>, mut progress: VideoProgress, job: file_converter.Job) -> RunOutcome needs { std.sys.Process } fails { file_converter.ConvertError } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: job.is_watched(),
+        reset_sigpipe: true,
+    }
+    let c = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { .. } => fail file_converter.convert_error("Failed to execute ffmpeg. Is it installed?"),
+    }
+    job.set_child(c.pid())
+    let out = RunOutcome { status: std.sys.Exit.Unknown, cancelled: false, clean: false, head: [], tail: [] }
+    let failed = try {
+        drive(mut c, mut progress, mut out, job)?
+        false
+    } catch {
+        file_converter.ConvertError { .. } => true,
+    }
+    if failed {
+        // Still running (or not reaped): kill its group and reap it before the error goes up.
+        std.sys.IoChild.abort(move c)
+        job.set_child(0u32)
+        fail file_converter.convert_error("Failed to run ffmpeg")
+    }
+    if out.clean {
+        let status = try {
+            std.sys.IoChild.close_exit(move c)?
+        } catch {
+            std.sys.IoError { .. } => out.status,
+        }
+        out.status = status
+    } else {
+        std.sys.IoChild.abort(move c)
+    }
+    job.set_child(0u32)
+    out
+}
+
+/// Whether `input` is a regular file once its links are followed. Only a regular file is probed
+/// first: a pipe or FIFO can be read once, so ffmpeg runs on it once, without progress.
+fn is_regular_input(input: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(resolved(input))?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st is .Some(found) { return found.kind == .File }
+    false
+}
+
+/// The duration of `input` as ffmpeg prints it, in microseconds; `0` when unknown. Runs
+/// `ffmpeg -i`, which prints the stream table and then fails for want of an output.
+priv fn probe_duration_us(program: str, input: str, job: file_converter.Job) -> u64 needs { std.sys.Process } fails { file_converter.ConvertError } {
+    let args: Vec<str> = []
+    add(mut args, "-hide_banner")
+    add(mut args, "-nostdin")
+    add(mut args, "-i")
+    add(mut args, file_argument(input))
+    let idle = VideoProgress { total_us: 0, done_us: 0, line: [], broken: false }
+    let out = run_ffmpeg(program, args, mut idle, job)?
+    if out.cancelled || job.is_cancelled() {
+        fail file_converter.convert_error(file_converter.CANCELLED)
+    }
+    duration_us(out.head.view_of())
+}
+
 pub fn convert_video(
     input: str,
-    output: str,
+    staged: file_converter.Staged,
     from: file_converter.Format,
     to: file_converter.Format,
     crf: Option<u32>,
     verbose: bool,
-) needs { std.sys.Stdio, std.sys.Process } fails { file_converter.ConvertError } {
+    job: file_converter.Job,
+) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { file_converter.ConvertError } {
+    let output = staged.path
     let found = find_ffmpeg()
     let program = ""
     if found is .Some(path) {
@@ -171,24 +542,30 @@ pub fn convert_video(
         fail file_converter.convert_error(missing_ffmpeg_message())
     }
     file_converter.note(verbose, "Converting video: ${input} (${from.extension()} → ${to.extension()})")
+    job.checkpoint()?
     let args = ffmpeg_args(input, output, to, crf ?? 23)
-    let cmd = std.sys.command(program)
+    // Progress comes from ffmpeg's stdout, so it is asked for only when the output is a staged
+    // file. A device or pipe output is written to stdout by ffmpeg and gets no progress.
+    let progress = VideoProgress { total_us: 0, done_us: 0, line: [], broken: false }
+    if staged.temporary && is_regular_input(input) {
+        let total = probe_duration_us(program, input, job)?
+        if total > 0 {
+            args = with_progress(args)
+            progress = VideoProgress { total_us: total, done_us: 0, line: [], broken: false }
+        }
+    }
     let shown = "Running: ${program}"
-    for a in args {
-        std.sys.arg(mut cmd, a)
+    for i in 0..args.len() {
         shown.push(" ")
-        shown.push(a)
+        shown.push(args[i].clone())
     }
     file_converter.note(verbose, shown)
-    let out = try {
-        std.sys.run_bytes(cmd, CAPTURE_LIMIT)?
-    } catch {
-        std.sys.IoError { .. } => fail file_converter.convert_error(
-            "Failed to execute ffmpeg. Is it installed?",
-        )
+    let out = run_ffmpeg(program, args, mut progress, job)?
+    if out.cancelled || job.is_cancelled() {
+        fail file_converter.convert_error(file_converter.CANCELLED)
     }
     if !succeeded(out.status) {
-        let tail = last_lines(out.stderr.view_of())
+        let tail = last_lines(out.tail.view_of())
         fail file_converter.convert_error(file_converter.unstaged("ffmpeg failed ${describe(out.status)}:\n${tail}"))
     }
     file_converter.note(verbose, "Successfully converted: ${output}")

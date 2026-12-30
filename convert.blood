@@ -6,18 +6,25 @@ pub struct ConvertOptions {
     pub quality: Option<u8> = .None
     pub crf: Option<u32> = .None
     pub verbose: bool = false
+    /// When true the result never replaces an existing file: whatever now stands at the output
+    /// (links followed) is kept and the result is saved under the first free sibling name,
+    /// which the caller learns from `convert_with_result`. False (the default, and what the
+    /// CLI uses) replaces the output as before. Only `convert_with_result` honours it.
+    pub keep_existing: bool = false
 }
 
-/// Converts `input` to `output`, refusing same-format and cross-category requests.
-/// Answers warnings about a result that was written but is not complete or exact;
-/// every caller must show them.
-pub fn convert(
+/// Converts `input` into a staged output ready to commit, refusing same-format and
+/// cross-category requests. The caller commits (see `commit_output`), checks cancellation
+/// first, and answers the warnings about a result that was written but is not complete or
+/// exact; every caller must show them.
+priv fn convert_to_staged(
     input: str,
     output: str,
     from: Format,
     to: Format,
     options: ConvertOptions,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ConvertError } {
+    job: Job,
+) -> (Staged, Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ConvertError } {
     if from == to {
         fail convert_error(
             "Input and output formats are the same (${from.label()}). Nothing to convert.",
@@ -36,20 +43,77 @@ pub fn convert(
     if from_cat == .Audio {
         file_converter.audio.check_audio_target(to)?
     }
+    job.checkpoint()?
     let staged = stage_output(output)?
+    if options.keep_existing && !staged.temporary {
+        // A pipe, device or folder is written in place, which keep-existing must never do:
+        // the window refuses these outputs before a job starts, and here they simply fail.
+        discard_output(staged)
+        fail convert_error("Output is not a regular file: ${output}")
+    }
     let warnings: Vec<str> = []
     try {
         match from_cat {
-            .Image => file_converter.image.convert_image(input, staged.path, from, to, options.quality, options.verbose)?,
-            .Audio => { warnings = file_converter.audio.convert_audio(input, staged.path, from, to, options.verbose)? }
-            .Document => { warnings = file_converter.doc.convert_document(input, staged.path, from, to, options.verbose)? }
-            .Video => file_converter.video.convert_video(input, staged.path, from, to, options.crf, options.verbose)?,
+            .Image => file_converter.image.convert_image(input, staged.path, from, to, options.quality, options.verbose, job)?,
+            .Audio => { warnings = file_converter.audio.convert_audio(input, staged.path, from, to, options.verbose, job)? }
+            .Document => { warnings = file_converter.doc.convert_document(input, staged.path, from, to, options.verbose, job)? }
+            .Video => file_converter.video.convert_video(input, staged, from, to, options.crf, options.verbose, job)?,
         }
     } catch {
         ConvertError { message } => {
             discard_output(staged)
             fail convert_error(unstaged(message))
         }
+    }
+    (staged, warnings)
+}
+
+/// Converts `input` to `output` and answers warnings plus the path the result was saved
+/// under (which differs from `output` when `keep_existing` kept an existing file).
+/// `job` carries a request to stop, which fails with `CANCELLED` and leaves the output as
+/// it was, and receives measured progress.
+pub fn convert_with_result(
+    input: str,
+    output: str,
+    from: Format,
+    to: Format,
+    options: ConvertOptions,
+    job: Job,
+) -> (Vec<str>, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { ConvertError } {
+    let (staged, warnings) = convert_to_staged(input, output, from, to, options, job)?
+    // The last chance to stop: after the commit the old output is gone.
+    if job.is_cancelled() {
+        discard_output(staged)
+        fail convert_error(CANCELLED)
+    }
+    if options.keep_existing {
+        let placed = commit_output_keep_existing(staged)?
+        return (warnings, placed)
+    }
+    let placed: str = if staged.temporary { staged.target.clone() } else { staged.path.clone() }
+    commit_output(staged)?
+    (warnings, placed)
+}
+
+/// Converts `input` to `output`, replacing it as before, and answers the warnings.
+/// `keep_existing` is not honoured here: callers that need it use `convert_with_result`,
+/// which is also where the hard-link commit (and its Libc effect) lives, so the CLI chain
+/// stays exactly as it was.
+pub fn convert_with(
+    input: str,
+    output: str,
+    from: Format,
+    to: Format,
+    options: ConvertOptions,
+    job: Job,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ConvertError } {
+    if options.keep_existing {
+        fail convert_error("keep_existing requires convert_with_result")
+    }
+    let (staged, warnings) = convert_to_staged(input, output, from, to, options, job)?
+    if job.is_cancelled() {
+        discard_output(staged)
+        fail convert_error(CANCELLED)
     }
     commit_output(staged)?
     warnings

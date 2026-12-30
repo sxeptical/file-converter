@@ -14,8 +14,10 @@ fn doc_test_convert(
     from: file_converter.Format,
     to: file_converter.Format,
 ) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let job = file_converter.Job.new()
+    defer file_converter.Job.release(move job)
     try {
-        let _ = file_converter.doc.convert_document(input, output, from, to, false)?
+        let _ = file_converter.doc.convert_document(input, output, from, to, false, job)?
         ""
     } catch {
         file_converter.ConvertError { message } => message
@@ -24,7 +26,7 @@ fn doc_test_convert(
 
 test "strip html tags (Rust port)" {
     let html = "<html><body><h1>Hello</h1><p>World</p></body></html>"
-    let text = file_converter.doc.strip_html_tags(html)
+    let text = stripped(html)
     assert text.contains("Hello")
     assert text.contains("World")
     assert !text.contains("<h1>")
@@ -88,23 +90,23 @@ test "md to html (Rust port)" {
 
 test "markdown features match pulldown-cmark output" {
     let src = "- [ ] todo\n- [x] done\n\n| a | b |\n|---|:-:|\n| 1 |\n\na ~~del~~ b ~one~\n\nref[^x]\n\n[^x]: note\n"
-    let html = file_converter.doc.render_markdown(src)?
+    let html = markdown_of(src)?
     let expected = "<ul>\n<li><input disabled=\"\" type=\"checkbox\"/>\ntodo</li>\n<li><input disabled=\"\" type=\"checkbox\" checked=\"\"/>\ndone</li>\n</ul>\n<table><thead><tr><th>a</th><th style=\"text-align: center\">b</th></tr></thead><tbody>\n<tr><td>1</td><td style=\"text-align: center\"></td></tr>\n</tbody></table>\n<p>a <del>del</del> b <del>one</del></p>\n<p>ref<sup class=\"footnote-reference\"><a href=\"#x\">1</a></sup></p>\n<div class=\"footnote-definition\" id=\"x\"><sup class=\"footnote-definition-label\">1</sup>\n<p>note</p>\n</div>\n"
     assert html == expected
-    let empty = file_converter.doc.render_markdown("")?
+    let empty = markdown_of("")?
     assert empty == ""
-    let esc = file_converter.doc.render_markdown("x \\[^a] y\n\n[^a]: def\n")?
+    let esc = markdown_of("x \\[^a] y\n\n[^a]: def\n")?
     assert esc.contains("x [^a] y")
 }
 
 test "html to text quirks" {
     let html = "<P>Hello\u{00A0}World</P>\n<DIV>  a   b  </DIV>\n<T>stop>go</T>\n<script>skip\n</script>after\n<br/>x"
-    let text = file_converter.doc.strip_html_tags(html)
+    let text = stripped(html)
     assert text == "Hello World\n\n\na b\n\nstop\ngo\nafter\nx"
     assert !text.contains("skip\n</script>")
-    assert file_converter.doc.strip_html_tags("<p>one</p><p>two</p>") == "one\n\ntwo"
-    assert file_converter.doc.strip_html_tags("") == ""
-    let dot_i = file_converter.doc.strip_html_tags("İ<script>secret</script>after")
+    assert stripped("<p>one</p><p>two</p>") == "one\n\ntwo"
+    assert stripped("") == ""
+    let dot_i = stripped("İ<script>secret</script>after")
     assert !dot_i.contains("secret")
     assert dot_i.contains("after")
 }
@@ -175,10 +177,10 @@ test "malformed and truncated inputs fail cleanly" {
 
 test "deep markdown blocks do not overflow" {
     let deep = "${std.text.repeat("> ", 400)}deep\n"
-    let html = file_converter.doc.render_markdown(deep)?
+    let html = markdown_of(deep)?
     assert html.contains("<p>deep</p>")
     let big = std.text.repeat("**x** ", 2000)
-    let out = file_converter.doc.render_markdown(big)?
+    let out = markdown_of(big)?
     assert out.contains("<strong>x</strong>")
 }
 
@@ -205,32 +207,44 @@ test "text to pdf is valid and matches line coordinates" {
 
 test "markdown fence info decodes html entities and numeric reference rules" {
     let src = "```&amp;\nx\n```\n\n```&copy; extra\nx\n```\n\n```&#0;\nx\n```\n\n```&#00000065;\nx\n```\n\n```&NotEqualTilde;\nx\n```\n\n```&#9;\nx\n```\n"
-    let html = file_converter.doc.render_markdown(src)?
+    let html = markdown_of(src)?
     assert html == "<pre><code class=\"language-&amp;\">x\n</code></pre>\n<pre><code class=\"language-©\">x\n</code></pre>\n<pre><code class=\"language-�\">x\n</code></pre>\n<pre><code class=\"language-&amp;#00000065;\">x\n</code></pre>\n<pre><code class=\"language-≂̸\">x\n</code></pre>\n<pre><code class=\"language-\t\">x\n</code></pre>\n"
 }
 
 test "markdown footnote labels normalize whitespace and keep escaped labels" {
     let src = "x[^a b] y[^a\\*b] z[^a*b] q[^AbC]\n\n[^a  b]: one\n[^a\\*b]: two\n[^a*b]: three\n[^abc]: four\n"
-    let html = file_converter.doc.render_markdown(src)?
+    let html = markdown_of(src)?
     assert html == "<p>x<sup class=\"footnote-reference\"><a href=\"#a b\">1</a></sup> y<sup class=\"footnote-reference\"><a href=\"#a\\*b\">2</a></sup> z<sup class=\"footnote-reference\"><a href=\"#a*b\">3</a></sup> q<sup class=\"footnote-reference\"><a href=\"#AbC\">4</a></sup></p>\n<div class=\"footnote-definition\" id=\"a b\"><sup class=\"footnote-definition-label\">1</sup>\n<p>one</p>\n</div>\n<div class=\"footnote-definition\" id=\"a\\*b\"><sup class=\"footnote-definition-label\">2</sup>\n<p>two</p>\n</div>\n<div class=\"footnote-definition\" id=\"a*b\"><sup class=\"footnote-definition-label\">3</sup>\n<p>three</p>\n</div>\n<div class=\"footnote-definition\" id=\"abc\"><sup class=\"footnote-definition-label\">5</sup>\n<p>four</p>\n</div>\n"
 }
 
 test "markdown tables split body pipes like pulldown-cmark and reject code-pipe headers" {
     let src = "| a | b |\n|---|---|\n| `x|y` | z |\n| `q\\|r` | s |\n\n| `a|b` | h2 |\n|---|---|\n| 1 | 2 |\n"
-    let html = file_converter.doc.render_markdown(src)?
+    let html = markdown_of(src)?
     assert html == "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody>\n<tr><td>`x</td><td>y`</td></tr>\n<tr><td><code>q|r</code></td><td>s</td></tr>\n</tbody></table>\n<p>| <code>a|b</code> | h2 |\n|---|---|\n| 1 | 2 |</p>\n"
 }
 
 test "markdown footnote definitions stay inside list items" {
     let src = "- item[^a]\n\n  [^a]: def inside\n- second[^a]\n\n1. one[^b]\n   [^b]: def\n2. two\n"
-    let html = file_converter.doc.render_markdown(src)?
+    let html = markdown_of(src)?
     assert html == "<ul>\n<li>\n<p>item<sup class=\"footnote-reference\"><a href=\"#a\">1</a></sup></p>\n<div class=\"footnote-definition\" id=\"a\"><sup class=\"footnote-definition-label\">1</sup>\n<p>def inside</p>\n</div>\n</li>\n<li>\n<p>second<sup class=\"footnote-reference\"><a href=\"#a\">1</a></sup></p>\n</li>\n</ul>\n<ol>\n<li>one<sup class=\"footnote-reference\"><a href=\"#b\">2</a></sup>\n<div class=\"footnote-definition\" id=\"b\"><sup class=\"footnote-definition-label\">2</sup>\n<p>def</p>\n</div>\n</li>\n<li>two</li>\n</ol>\n"
 }
 
 test "markdown marker selection is linear on a long marker run" {
     let src = "FCFNMARKQ${std.text.repeat("X", 100000)}"
-    let html = file_converter.doc.render_markdown(src)?
+    let html = markdown_of(src)?
     assert html.starts_with("<p>FCFNMARKQXXXX")
     assert html.ends_with("</p>\n")
     assert html.len() == 100000u64 + 17u64
+}
+
+priv fn markdown_of(src: str) -> str fails { file_converter.ConvertError } {
+    let job = file_converter.Job.new()
+    defer file_converter.Job.release(move job)
+    file_converter.doc.render_markdown_with(src, job)?
+}
+
+priv fn stripped(html: str) -> str {
+    let job = file_converter.Job.new()
+    defer file_converter.Job.release(move job)
+    file_converter.doc.strip_html_tags_with(html, job) ?? ""
 }

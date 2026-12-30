@@ -271,6 +271,7 @@ pub fn csv_to_json(
     input: str,
     output: str,
     verbose: bool,
+    job: file_converter.Job,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let bytes = file_converter.read_input(input)?
     let src = bytes.view_of()
@@ -315,6 +316,7 @@ pub fn csv_to_json(
     let out = std.bytes.Bytes.new()
     let count: u64 = 0
     loop {
+        job.checkpoint()?
         let more = csv_next(src, mut st, mut buf, mut ends)
         if !more { break }
         let got = ends.len()
@@ -371,6 +373,7 @@ pub fn csv_to_tsv(
     input: str,
     output: str,
     verbose: bool,
+    job: file_converter.Job,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let bytes = file_converter.read_input(input)?
     let src = bytes.view_of()
@@ -407,6 +410,7 @@ pub fn csv_to_tsv(
 
     let count: u64 = 0
     loop {
+        job.checkpoint()?
         let more = csv_next(src, mut st, mut buf, mut ends)
         if !more { break }
         let got = ends.len()
@@ -454,12 +458,17 @@ pub fn json_to_csv(
     input: str,
     output: str,
     verbose: bool,
+    job: file_converter.Job,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let json_content = doc_read_utf8(input, "JSON")?
+    job.checkpoint()?
     let root = try {
-        json_parse(json_content)?
+        json_parse(json_content, job)?
     } catch {
-        JsonError { message } => fail file_converter.convert_error("Failed to parse JSON (expected array of objects): ${message}")
+        JsonError { message } => {
+            if job.is_cancelled() { fail file_converter.convert_error(file_converter.CANCELLED) }
+            fail file_converter.convert_error("Failed to parse JSON (expected array of objects): ${message}")
+        }
     }
     let records: Vec<Json> = match root {
         .Arr(xs) => xs,
@@ -469,9 +478,19 @@ pub fn json_to_csv(
         fail file_converter.convert_error("JSON array is empty")
     }
 
+    let out = std.bytes.Bytes.new()
+    let columns = csv_rows_into(mut out, records, job)?
+    doc_write_bytes(output, out)?
+    file_converter.note(verbose, "Converted JSON to CSV (${records.len()} records, ${columns} columns)")
+}
+
+/// Writes the CSV header and then one row per record into `out`, and answers the number of
+/// columns. Both passes check for a stop request on every record, so a long array stops promptly.
+pub fn csv_rows_into(mut out: std.bytes.Bytes, records: Vec<Json>, job: file_converter.Job) -> u64 fails { file_converter.ConvertError } {
     let headers: Vec<str> = []
     let header_idx: Map<str, u64> = Map.new()
     for rec in records {
+        job.checkpoint()?
         match rec {
             .Obj(entries) => {
                 for e in entries {
@@ -487,12 +506,12 @@ pub fn json_to_csv(
         }
     }
 
-    let out = std.bytes.Bytes.new()
     csv_write_headers(mut out, headers)
     let slots: Vec<u64> = []
     for _ in 0..headers.len() { slots.push(u64.MAX) }
     let tmp = std.bytes.Bytes.new()
     for rec in records {
+        job.checkpoint()?
         match rec {
             .Obj(entries) => {
                 for i in 0..entries.len() {
@@ -523,6 +542,5 @@ pub fn json_to_csv(
             _ => (),
         }
     }
-    doc_write_bytes(output, out)?
-    file_converter.note(verbose, "Converted JSON to CSV (${records.len()} records, ${headers.len()} columns)")
+    headers.len()
 }

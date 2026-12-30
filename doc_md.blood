@@ -672,7 +672,7 @@ fn md_leading_cols(s: str, a: u64, b: u64) -> u64 {
 
 /// Replaces top-level GFM footnote definitions with paragraph sentinels and
 /// fills `st.fn_lookup` / `st.fn_defs`. Returns the rewritten document.
-fn md_extract_footnotes(src: str, mut st: MdState) -> str {
+fn md_extract_footnotes(src: str, mut st: MdState, job: file_converter.Job) -> str fails { file_converter.ConvertError } {
     let lines = doc_lines(src)
     let main = std.bytes.Bytes.new()
     let nlines = lines.len()
@@ -688,6 +688,7 @@ fn md_extract_footnotes(src: str, mut st: MdState) -> str {
     let active_list_q: u64 = 0
 
     while i < nlines {
+        if i % 64 == 0 { job.checkpoint()? }
         let (a, b) = lines[i]
         let (qcs, qdepth) = md_quote_content(src, a, b)
         if in_fence {
@@ -2318,7 +2319,10 @@ fn md_render_body(mut out: std.bytes.Bytes, src: str, mut st: MdState) {
     })
 }
 
-pub fn render_markdown(src: str) -> str fails { file_converter.ConvertError } {
+/// Renders Markdown to HTML. `job` is checked between the stages and while footnotes are read;
+/// the Markdown parser itself (pkg/md) runs to its end once started.
+pub fn render_markdown_with(src: str, job: file_converter.Job) -> str fails { file_converter.ConvertError } {
+    job.checkpoint()?
     let norm = md_normalize_newlines(src)
     let fn_mark = md_pick_mark(norm)
     let st = MdState {
@@ -2335,10 +2339,13 @@ pub fn render_markdown(src: str) -> str fails { file_converter.ConvertError } {
         brk_close: "^${fn_mark}C^",
         til_mark: "^${fn_mark}T^",
     }
-    let main_src = md_extract_footnotes(norm, mut st)
+    let main_src = md_extract_footnotes(norm, mut st, job)?
+    job.checkpoint()?
     let protected = md_protect_escaped_refs(main_src, st.esc_mark, st.lbl_mark)
+    job.checkpoint()?
     let out = std.bytes.Bytes.new()
     md_render_body(mut out, protected, mut st)
+    job.checkpoint()?
     if st.overflow || out.len() > MAX_OUTPUT_BYTES {
         fail file_converter.convert_error("Output is too large")
     }

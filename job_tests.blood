@@ -1,0 +1,28 @@
+namespace file_converter
+
+test "a job shares cancellation and progress between handles" {
+    let j = Job.new()
+    let other = j.share()
+    assert j.progress() is .None
+    other.set_progress(1, 4)
+    assert (j.progress() ?? 0u32) == 250u32
+    assert !other.is_cancelled()
+    j.request_cancel()
+    assert other.is_cancelled()
+    other.release()
+    j.release()
+}
+
+test "a watched job says so to every handle, and killing with no child running does nothing" {
+    provide { std.sys.Host } {
+        let j = Job.new()
+        assert !j.is_watched()
+        Job.watch(mut j)
+        let other = j.share()
+        assert other.is_watched()
+        other.set_child(0u32)
+        assert other.kill_child()
+        other.release()
+        j.release()
+    }
+}

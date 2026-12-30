@@ -22,7 +22,16 @@ pub struct WavSink {
     /// The write failure that stopped the conversion, if any. It tells a failed write
     /// apart from a failed decode.
     pub io_error: Option<str> = .None
+    /// The conversion's job: every decoder writes through here, so a stop request is seen at
+    /// each `CANCEL_CHECK_SAMPLES` pushed samples and each flush.
+    priv job: file_converter.Job
+    /// Size of the input the decoder reads (`0` while unknown), and how far it has read.
+    priv input_total: u64 = 0
+    priv input_done: u64 = 0
 }
+
+/// Samples pushed between two looks at the job (about 1 ms of decoding at most).
+priv const CANCEL_CHECK_SAMPLES: u64 = 4096u64
 
 /// Writes `bytes` to `fd`, returning the failure text (prefixed by `prefix`) on error.
 priv fn write_or_text(fd: std.os.Fd, bytes: [u8], prefix: str) -> Option<str> needs { std.sys.Fs } {
@@ -35,7 +44,7 @@ priv fn write_or_text(fd: std.os.Fd, bytes: [u8], prefix: str) -> Option<str> ne
 }
 
 /// Opens `path` for a new WAV file, creating or truncating it.
-pub fn WavSink.open(path: str) -> WavSink needs { std.sys.Fs } fails { file_converter.ConvertError } {
+pub fn WavSink.open(path: str, job: file_converter.Job) -> WavSink needs { std.sys.Fs } fails { file_converter.ConvertError } {
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
     } catch {
@@ -48,7 +57,7 @@ pub fn WavSink.open(path: str) -> WavSink needs { std.sys.Fs } fails { file_conv
     } catch {
         std.sys.IoError { .. } => false
     }
-    WavSink { fd, path: path.clone(), seekable, pending: std.bytes.Bytes.with_capacity(SINK_FLUSH_BYTES) }
+    WavSink { fd, path: path.clone(), seekable, pending: std.bytes.Bytes.with_capacity(SINK_FLUSH_BYTES), job: job.share() }
 }
 
 /// Fixes the format and writes a placeholder header. Call once, before the first `push`.
@@ -74,11 +83,31 @@ pub fn WavSink.push(mut s: WavSink, sample: f32) needs { std.sys.Fs } fails { fi
     if s.pushed >= file_converter.MAX_AUDIO_SAMPLES {
         fail file_converter.convert_error("decoded audio exceeds the sample limit")
     }
+    if s.pushed % CANCEL_CHECK_SAMPLES == 0 {
+        s.job.checkpoint()?
+    }
     s.pending.push_u16_le(sample_to_i16(sample).to_u16())
     s.pushed += 1
     if s.seekable && s.pending.len() >= SINK_FLUSH_BYTES {
         WavSink.flush(mut s)?
     }
+}
+
+/// Sets the size of the input the decoder reads, so that `consumed` can report a fraction of it.
+pub fn WavSink.expect_input(mut s: WavSink, total: u64) {
+    s.input_total = total
+}
+
+/// Reports that the decoder has read its input up to byte `pos`. Progress is measured input
+/// bytes, only ever increasing, reported about every 0.1% and never at the very end (the output
+/// is not complete until it is committed).
+pub fn WavSink.consumed(mut s: WavSink, pos: u64) {
+    if s.input_total == 0 { return }
+    let step = s.input_total / 1000
+    if step == 0 { return }
+    if pos >= s.input_total || pos < s.input_done + step { return }
+    s.input_done = pos
+    s.job.set_progress(pos, s.input_total)
 }
 
 /// Appends every sample in `samples`, in order.
@@ -127,9 +156,10 @@ pub fn WavSink.finish(mut s: WavSink) -> u64 needs { std.sys.Fs } fails { file_c
 
 /// Closes the file of a finished conversion. Some file systems report a failed write only here.
 pub fn WavSink.commit(move s: WavSink) needs { std.sys.Fs } fails { file_converter.ConvertError } {
-    let path = s.path.clone()
+    let WavSink { fd, path, seekable: _, began: _, rate: _, channels: _, pushed: _, pending: _, io_error: _, job } = move s
+    job.release()
     try {
-        std.sys.Fs.close(move s.fd)?
+        std.sys.Fs.close(move fd)?
     } catch {
         std.sys.IoError { kind, .. } => fail file_converter.convert_error("Failed to write WAV file: ${path}: ${kind}"),
     }
@@ -137,5 +167,7 @@ pub fn WavSink.commit(move s: WavSink) needs { std.sys.Fs } fails { file_convert
 
 /// Closes the file of a conversion that is abandoned.
 pub fn WavSink.close(move s: WavSink) needs { std.sys.Fs } {
-    std.sys.Fs.close_quiet(move s.fd)
+    let WavSink { fd, path: _, seekable: _, began: _, rate: _, channels: _, pushed: _, pending: _, io_error: _, job } = move s
+    job.release()
+    std.sys.Fs.close_quiet(move fd)
 }

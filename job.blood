@@ -1,0 +1,97 @@
+namespace file_converter
+
+/// The message of the `ConvertError` a cancelled conversion fails with.
+pub const CANCELLED: str = "Cancelled"
+
+/// `Job.permille` while progress cannot be measured.
+priv const PROGRESS_UNKNOWN: u32 = 4_294_967_295
+
+/// What a running conversion shares with whoever started it: a request to stop, how far it
+/// has got, and the process ID of its ffmpeg child. Every holder calls `release` once.
+pub struct Job {
+    priv cancel: std.sync.Shared<std.sync.Atomic<u32>>
+    priv permille: std.sync.Shared<std.sync.Atomic<u32>>
+    /// The process ID of the running ffmpeg, or `0` while none runs.
+    priv child: std.sync.Shared<std.sync.Atomic<u32>>
+    /// Whether a signal watcher can stop this conversion. Only then may ffmpeg run in its own
+    /// process group: otherwise a terminal's Ctrl+C would reach nothing that stops it.
+    priv watched: bool = false
+}
+
+pub fn Job.new() -> Job {
+    Job {
+        cancel: std.sync.Shared.new_atomic<u32>(0u32),
+        permille: std.sync.Shared.new_atomic<u32>(PROGRESS_UNKNOWN),
+        child: std.sync.Shared.new_atomic<u32>(0u32),
+    }
+}
+
+/// Another handle on the same job.
+pub fn Job.share(j: Job) -> Job {
+    Job { cancel: j.cancel.share(), permille: j.permille.share(), child: j.child.share(), watched: j.watched }
+}
+
+pub fn Job.release(move j: Job) {
+    let Job { cancel, permille, child, watched: _ } = j
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move permille)
+    std.sync.Shared.release_atomic(move child)
+}
+
+/// Marks the job as watched by a signal watcher. Call before `share`, so every handle agrees.
+pub fn Job.watch(mut j: Job) {
+    j.watched = true
+}
+
+/// Whether a signal watcher stops this job (see `Job.watch`).
+pub fn Job.is_watched(j: Job) -> bool {
+    j.watched
+}
+
+/// Records the process ID of the ffmpeg now running (`0` once it is reaped).
+pub fn Job.set_child(j: Job, pid: u32) {
+    j.child.with(|a: std.sync.Atomic<u32>| a.store(pid, .SeqCst))
+}
+
+/// Kills the running ffmpeg with SIGKILL, if one is running. Used when a stop is forced. Answers
+/// `false` only when the kill failed for a reason other than ffmpeg having already exited.
+pub fn Job.kill_child(j: Job) -> bool needs { std.sys.Process } {
+    let pid = j.child.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(.SeqCst) })
+    if pid == 0u32 { return true }
+    try {
+        std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?
+        true
+    } catch {
+        // ESRCH means ffmpeg has exited since its pid was recorded, which is what a stop wants.
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+/// Asks the conversion to stop. Safe from any thread, and more than once.
+pub fn Job.request_cancel(j: Job) {
+    j.cancel.with(|a: std.sync.Atomic<u32>| a.store(1u32, .SeqCst))
+}
+
+pub fn Job.is_cancelled(j: Job) -> bool {
+    j.cancel.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(.SeqCst) }) != 0u32
+}
+
+/// Call at sensible points in long work: fails with `CANCELLED` once a stop was asked for.
+pub fn Job.checkpoint(j: Job) fails { ConvertError } {
+    if j.is_cancelled() { fail convert_error(CANCELLED) }
+}
+
+/// Records measured progress. Call only with a known, non-zero total.
+pub fn Job.set_progress(j: Job, done: u64, total: u64) {
+    if total == 0 { return }
+    let capped = if done > total { total } else { done }
+    let permille = (capped.to_f64() / total.to_f64() * 1000.0).to_u64()
+    let value: u32 = (if permille > 1000 { 1000u64 } else { permille }).to_u32()
+    j.permille.with(|a: std.sync.Atomic<u32>| a.store(value, .SeqCst))
+}
+
+/// Measured progress in thousandths, or `.None` when there is none to show.
+pub fn Job.progress(j: Job) -> Option<u32> {
+    let v = j.permille.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(.SeqCst) })
+    if v == PROGRESS_UNKNOWN { .None } else { .Some(v) }
+}

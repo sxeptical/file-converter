@@ -56,6 +56,9 @@ pub struct Staged {
     pub target: str
     /// False when the output is a device or pipe and is written directly.
     pub temporary: bool
+    /// True when staging copied this mode from a file that stood at the target: only then may
+    /// a keep-existing commit reset it (to ordinary new-file permissions).
+    pub mode_copied: bool = false
 }
 
 /// `text` with every staging name turned back into the name the user asked for.
@@ -146,6 +149,85 @@ fn leaf_start(path: str) -> u64 {
     start
 }
 
+/// Whether `target` (its links followed) is written in place: a device, or an existing file
+/// that is not regular, such as a pipe or a FIFO.
+fn direct_target(target: str) -> bool needs { std.sys.Fs } {
+    if is_device_path(target) { return true }
+    if stat_of(target) is .Some(found) { return found.kind != .File }
+    false
+}
+
+/// Whether a conversion writes `output` in place rather than through a staged file (see
+/// `stage_output`). Such an output may block its own open, or take data already sent, so the
+/// window refuses it and the CLI never stops a conversion that writes it.
+pub fn direct_output(output: str) -> bool needs { std.sys.Fs } {
+    if follow_links(output) is .Some(target) { return direct_target(target) }
+    false
+}
+
+/// Why the window cannot write `output`, or `.None` when it can: a pipe, device or other special
+/// file is refused, because writing it could wait forever (see `direct_output`).
+pub fn unsupported_output_message(output: str) -> Option<str> needs { std.sys.Fs } {
+    if direct_output(output) {
+        return .Some("Output is not a regular file (a pipe, device or other special file): ${output}")
+    }
+    .None
+}
+
+/// The last part of a staging name for `output`: the requested name, or a shortened one when it is
+/// too long for a file name (`long.<ext>`, or nothing). ffmpeg picks the container from it.
+fn staged_leaf(output: str) -> str {
+    let name: str = output[leaf_start(output)..].clone()
+    if name.len() <= 180 { return name }
+    if path_extension(output) is .Some(ext) && ext.len() <= 16 {
+        return "long.$ext"
+    }
+    ""
+}
+
+/// Whether `name` is exactly a staging name of process `pid` for an output whose staged leaf is
+/// `leaf`: `.fc-tmp.<pid>.<digits>~<leaf>`. Other names that merely start the same way do not match.
+pub fn is_own_staged_name(name: str, pid: u32, leaf: str) -> bool {
+    let prefix = "${STAGE_MARK}${pid}."
+    if !name.starts_with(prefix) { return false }
+    let digits_end: u64 = prefix.len()
+    while digits_end < name.len() && name.byte(digits_end) >= '0' && name.byte(digits_end) <= '9' {
+        digits_end += 1
+    }
+    if digits_end == prefix.len() || digits_end >= name.len() || name.byte(digits_end) != '~' {
+        return false
+    }
+    let rest = name[digits_end + 1..].clone()
+    rest == leaf
+}
+
+/// Removes the staging files that process `pid` left next to `output`. A forced stop uses this,
+/// since the conversion never gets to clean up. Only regular files whose names are exactly this
+/// process's staging names are removed, and never `output` itself.
+pub fn discard_own_temps(output: str, pid: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    let Some(target) = follow_links(output) else { return }
+    let dir: str = target[0..leaf_start(target)].clone()
+    let folder: str = if dir.is_empty() { "." } else { dir.clone() }
+    let leaf = staged_leaf(output)
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(folder)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if listed is .Some(entries) {
+        for entry in entries {
+            let path = "${dir}${entry.name}"
+            if entry.kind == .File && is_own_staged_name(entry.name, pid, leaf) && !file_converter.video.is_same_file(path, output) {
+                try {
+                    std.sys.Fs.remove(path)?
+                } catch {
+                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Warning: could not remove temporary file ${path}: ${kind}"),
+                }
+            }
+        }
+    }
+}
+
 /// Prepares the output of a conversion. An existing file keeps its permissions, a
 /// symbolic link keeps pointing at the replaced file, a read-only file is refused, and
 /// a device or pipe is written directly.
@@ -159,7 +241,7 @@ pub fn stage_output(output: str) -> Staged needs { std.sys.Fs, std.sys.Stdio } f
         fail convert_error(refused)
     }
     let existing = stat_of(target)
-    let direct = is_device_path(target) || (existing is .Some(found) && found.kind != .File)
+    let direct = direct_target(target)
     if direct {
         return Staged { path: output.clone(), target: output.clone(), temporary: false }
     }
@@ -177,14 +259,8 @@ pub fn stage_output(output: str) -> Staged needs { std.sys.Fs, std.sys.Stdio } f
     let dir: str = target[0..leaf_start(target)].clone()
     // The staging name ends as the requested name does, not the link target's: ffmpeg
     // picks the container from it.
-    let name: str = output[leaf_start(output)..].clone()
-    if name.len() > 180 {
-        name = ""
-        if path_extension(output) is .Some(ext) && ext.len() <= 16 {
-            name = "long.$ext"
-        }
-    }
-    let (pid, seed) = std.sys.Fs.temp_seed("file-convert")
+    let name: str = staged_leaf(output)
+    let (pid, seed) = std.sys.Fs.temp_seed("bloodtype")
     for attempt in 0u64..64u64 {
         let path = "${dir}${STAGE_MARK}${pid}.${seed.wrapping_add(attempt)}~${name}"
         let opened = try std.sys.Fs.open(path, .CreateNew)
@@ -203,7 +279,7 @@ pub fn stage_output(output: str) -> Staged needs { std.sys.Fs, std.sys.Stdio } f
                     }
                 }
                 std.sys.Fs.close_quiet(move fd)
-                return Staged { path, target, temporary: true }
+                return Staged { path, target, temporary: true, mode_copied: mode.is_some() }
             }
             .Err(e) => {
                 if e.kind != .Exists { fail convert_error(refused) }
@@ -222,6 +298,187 @@ pub fn discard_output(staged: Staged) needs { std.sys.Fs, std.sys.Stdio } {
             std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Warning: could not remove temporary file ${staged.path}: ${kind}")
         }
     }
+}
+
+/// Whether anything at all is at `path`: a file, folder, pipe or a dangling symbolic link counts,
+/// because `lstat` sees the link itself where following it would miss a dangling one.
+pub fn output_present(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    found.is_some()
+}
+
+/// `path` without a trailing ` <number>` in its stem, and the next free number: `photo.jpg`
+/// gives (`photo.jpg`, 2), `photo 2.jpg` gives (`photo.jpg`, 3), so a kept-both save never
+/// produces `photo 2 2.jpg`. Only one to three trailing digits count as a counter — a year
+/// (`report 2024.html` → `report 2024 2.html`) or a long digit run (`scan 20261230123456789012.md`,
+/// far beyond a `u64` counter if parsed) is part of the name, never stripped or incremented,
+/// and only a single trailing number is ever replaced (`a 2 3.html` → `a 2 4.html`).
+fn numbered_base(path: str) -> (str, u64) {
+    let leaf = leaf_start(path)
+    let dot: u64 = path.len()
+    for i in leaf + 1u64..path.len() {
+        if path.byte(i) == '.' {
+            dot = i
+        }
+    }
+    let stem_end = dot
+    let digits_start: u64 = stem_end
+    while digits_start > leaf && path.byte(digits_start - 1u64) >= '0' && path.byte(digits_start - 1u64) <= '9' {
+        digits_start -= 1u64
+    }
+    if stem_end - digits_start <= 3u64 && digits_start < stem_end && digits_start > leaf && path.byte(digits_start - 1u64) == ' ' {
+        let num: u64 = 0u64
+        for i in digits_start..stem_end {
+            num = num * 10u64 + (path.byte(i) - '0').to_u64()
+        }
+        return ("${path[0..digits_start - 1u64]}${path[stem_end..path.len()]}", num + 1u64)
+    }
+    (path.clone(), 2u64)
+}
+
+/// `base` (already stripped of any counter by `numbered_base`) with ` n` before its extension,
+/// such as `/pics/photo 2.jpg`. Insertion never strips again, so `a 2 3.html` with `4` gives
+/// `a 2 4.html`, not `a 4.html`.
+fn insert_number(base: str, n: u64) -> str {
+    let leaf = leaf_start(base)
+    let dot: u64 = base.len()
+    for i in leaf + 1u64..base.len() {
+        if base.byte(i) == '.' {
+            dot = i
+        }
+    }
+    if dot == base.len() { "${base} ${n}" } else { "${base[0..dot]} ${n}${base[dot..base.len()]}" }
+}
+
+/// `path` with its counter set to `n`: `photo 2.jpg` with `3` gives `photo 3.jpg`.
+fn numbered_sibling(path: str, n: u64) -> str {
+    let (base, _next) = numbered_base(path)
+    insert_number(base, n)
+}
+
+/// The name `path` itself when nothing is there, or the first free `path` with ` 2`, ` 3`, …
+/// before its extension. Presence is checked, not reserved: the caller must still create the
+/// file exclusively (as `commit_output_keep_existing` does) to win a race.
+pub fn free_output_name(path: str) -> str needs { std.sys.Fs } {
+    if !output_present(path) {
+        return path.clone()
+    }
+    let (base, first) = numbered_base(path)
+    let num: u64 = first
+    for _attempt in 0u64..10000u64 {
+        let candidate = insert_number(base, num)
+        if !output_present(candidate) {
+            return candidate
+        }
+        num += 1u64
+    }
+    path.clone()
+}
+
+/// One fallback commit attempt for `candidate`: create it exclusively, then rename the staged
+/// file onto that just-created placeholder. Answers false when the name is already taken.
+fn commit_candidate_fallback(staged: Staged, candidate: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { ConvertError } {
+    let created = try std.sys.Fs.open(candidate, .CreateNew)
+    match move created {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            let moved = try {
+                std.sys.Fs.rename(staged.path, candidate)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if moved {
+                return true
+            }
+            try {
+                std.sys.Fs.remove(candidate)?
+            } catch {
+                std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Warning: could not remove temporary file ${candidate}: ${kind}")
+            }
+            fail convert_error("Finished file kept at ${staged.path} (could not finish saving as ${candidate})")
+        }
+        .Err(e) => {
+            if e.kind != .Exists {
+                fail convert_error("Finished file kept at ${staged.path} (could not save as ${candidate}: ${e.kind})")
+            }
+            false
+        }
+    }
+}
+
+/// Moves a finished conversion into place without ever replacing what is at the target. Each
+/// candidate name (`name`, `name 2`, `name 3`, …) is first claimed by hard-linking the finished
+/// staging file to it — `link` refuses an existing destination atomically, so whatever appeared
+/// during the conversion (or a dangling link, or a folder) is kept and the result lands beside
+/// it. Filesystems without hard links (some exFAT/network volumes) fall back to creating the
+/// candidate exclusively and renaming onto that placeholder; only there does a residual race
+/// remain: a partner who unlinks the placeholder in the instant before the rename could lose
+/// that race. Answers the path actually written. On any other failure the finished staging
+/// file is left where it is and named in the error, never silently discarded.
+pub fn commit_output_keep_existing(staged: Staged) -> str needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { ConvertError } {
+    if !staged.temporary {
+        return staged.target.clone()
+    }
+    // The kept-both result is a new file: when staging copied its mode from a file that stood
+    // at the target, reset it to ordinary new-file permissions. Otherwise the staging file's
+    // own creation mode (already umask-respecting) is left exactly as it is.
+    let opened: Option<std.os.Fd> = if staged.mode_copied {
+        try {
+            .Some(std.sys.Fs.open(staged.path, .Read)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    } else {
+        .None
+    }
+    match move opened {
+        .Some(fd) => {
+            let chmodded = try {
+                std.sys.set_file_mode(fd, 0o644)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !chmodded {
+                std.sys.Stdio.eprintln("Warning: could not set permissions on the finished file ${staged.path}")
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .None => {}
+    }
+    let (base, first) = numbered_base(staged.target)
+    let use_link = true
+    for attempt in 0u64..100u64 {
+        let candidate: str = if attempt == 0u64 { staged.target.clone() } else { insert_number(base, first + attempt - 1u64) }
+        if use_link {
+            let code: i32 = try {
+                std.os.link_bytes(std.bytes.of_str(staged.path), std.bytes.of_str(candidate))?
+                0i32
+            } catch {
+                std.os.Errno { code } => code,
+            }
+            if code == 0i32 {
+                discard_output(staged)
+                return candidate
+            }
+            if code == 17i32 {
+                // EEXIST: the name is taken, atomically and without touching its contents.
+                continue
+            }
+            // Any other refusal (a filesystem without hard links, most likely): fall back to
+            // exclusive-create + rename for this and every later candidate.
+            use_link = false
+        }
+        if commit_candidate_fallback(staged, candidate.clone())? {
+            return candidate
+        }
+    }
+    fail convert_error("Finished file kept at ${staged.path} (no free name beside ${staged.target} after 100 tries)")
 }
 
 /// Moves a finished conversion into place.

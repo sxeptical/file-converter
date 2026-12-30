@@ -168,6 +168,7 @@ pub fn aiff_decode(data: [u8], mut out: WavSink) needs { std.sys.Fs } fails { fi
     out.begin(fmt.rate, fmt.channels)?
     let at: u64 = 0u64
     while at < total {
+        file_converter.audio.WavSink.consumed(mut out, audio_start + at * bps)
         let p: u64 = audio_start + at * bps
         let v: f32 = if fmt.kind == 0u8 {
             if fmt.bits == 8u32 {

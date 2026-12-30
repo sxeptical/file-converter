@@ -102,3 +102,26 @@ test "convert refuses same and cross-category formats" {
         assert cross.starts_with("Cannot convert between different categories")
     }
 }
+
+/// `convert_with` for a caller that neither cancels nor shows progress.
+fn convert(
+    input: str,
+    output: str,
+    from: Format,
+    to: Format,
+    options: ConvertOptions,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ConvertError } {
+    let job = Job.new()
+    let warnings: Vec<str> = []
+    let failure: Option<str> = .None
+    try {
+        warnings = convert_with(input, output, from, to, options, job)?
+    } catch {
+        ConvertError { message } => { failure = .Some(message.clone()) }
+    }
+    job.release()
+    if failure is .Some(message) {
+        fail convert_error(message)
+    }
+    warnings
+}

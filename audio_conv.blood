@@ -14,6 +14,7 @@ priv fn decode_audio_bytes(
     mut out: WavSink,
 ) -> Vec<str> needs { std.sys.Fs } fails { file_converter.ConvertError } {
     let body = data[after_id3(data)..]
+    file_converter.audio.WavSink.expect_input(mut out, body.len())
     if tag_is(body, 0, b"RIFF") {
         wav_decode(body, mut out)?
         return []
@@ -56,6 +57,15 @@ pub fn check_audio_target(to: file_converter.Format) fails { file_converter.Conv
     }
 }
 
+/// What a conversion that failed while decoding reports. A failed write is reported as it is.
+/// The decoder's own stop report is `Cancelled`; any other message is a genuine decoding
+/// failure, even when a stop was asked for meanwhile, so it is never lost.
+pub fn audio_failure_text(input: str, message: str, move write_failure: Option<str>) -> str {
+    if write_failure is .Some(text) { return text.clone() }
+    if message == file_converter.CANCELLED { return file_converter.CANCELLED }
+    "Failed to probe audio format: ${input}: ${message}"
+}
+
 /// Converts an audio file to WAV. Only WAV output is supported.
 ///
 /// Decodes WAV, AIFF/AIFF-C, FLAC, MP3 and Ogg by content (with `from` as the
@@ -67,12 +77,14 @@ pub fn convert_audio(
     from: file_converter.Format,
     to: file_converter.Format,
     verbose: bool,
+    job: file_converter.Job,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     check_audio_target(to)?
     file_converter.note(verbose, "Decoding audio: ${input}")
+    job.checkpoint()?
     let raw = file_converter.read_input(input)?
     let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move raw)
-    let sink = WavSink.open(output)?
+    let sink = WavSink.open(output, job)?
     let warnings: Vec<str> = []
     let probe_failure: Option<str> = .None
     try {
@@ -83,13 +95,9 @@ pub fn convert_audio(
         }
     }
     if probe_failure is .Some(message) {
-        // A failed write is reported as it is; anything else is a decoding failure.
         let write_failure = sink.io_error.clone()
         WavSink.close(move sink)
-        if write_failure is .Some(text) {
-            fail file_converter.convert_error(text)
-        }
-        fail file_converter.convert_error("Failed to probe audio format: ${input}: ${message}")
+        fail file_converter.convert_error(audio_failure_text(input, message, write_failure))
     }
     let count: u64 = 0
     let finish_failure: Option<str> = .None

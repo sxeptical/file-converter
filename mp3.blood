@@ -265,6 +265,7 @@ pub fn decode_mp3(data: [u8], mut out: file_converter.audio.WavSink) needs { std
     let frames_done = 0u64
     let running = true
     while running {
+        file_converter.audio.WavSink.consumed(mut out, pos)
         let hopt = parse_header(data, pos)
         let .Some(hdr) = hopt else { break }
         if pos + hdr.frame_len > data.len() { break }

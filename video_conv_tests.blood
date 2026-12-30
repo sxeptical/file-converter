@@ -36,3 +36,196 @@ test "convert_video refuses same input and output file" {
         assert std.sys.Fs.read_text(path)? == "keep-me"
     }
 }
+
+test "the duration is read from the stream table ffmpeg prints" {
+    let a = std.bytes.of_str("Input #0, mov\n  Duration: 00:05:00.00, start: 0.0\n")
+    assert duration_us(a.view_of()) == 300_000_000u64
+    let b = std.bytes.of_str("  Duration: 00:00:10.5, start")
+    assert duration_us(b.view_of()) == 10_500_000u64
+    let c = std.bytes.of_str("  Duration: 01:02:03.123456789, bitrate")
+    assert duration_us(c.view_of()) == 3_723_123_456u64
+    let d = std.bytes.of_str("  Duration: 00:00:10.00")
+    assert duration_us(d.view_of()) == 10_000_000u64
+}
+
+test "an unreadable or odd duration is unknown" {
+    let na = std.bytes.of_str("  Duration: N/A, start: 0")
+    assert duration_us(na.view_of()) == 0u64
+    let negative = std.bytes.of_str("  Duration: -00:00:05.00, start")
+    assert duration_us(negative.view_of()) == 0u64
+    let minutes = std.bytes.of_str("  Duration: 00:61:00.00, start")
+    assert duration_us(minutes.view_of()) == 0u64
+    let none = std.bytes.of_str("Input #0, no duration line here")
+    assert duration_us(none.view_of()) == 0u64
+    let junk = std.bytes.of_str("  Duration: 0a:00:05.00, start")
+    assert duration_us(junk.view_of()) == 0u64
+}
+
+test "progress follows only measured positions, in order, before the end" {
+    let job = file_converter.Job.new()
+    defer file_converter.Job.release(move job)
+    let p = VideoProgress { total_us: 10_000_000u64, done_us: 0u64, line: [], broken: false }
+    let noise = std.bytes.of_str("out_time_us=N/A\nout_time_us=-5\nprogress=continue\n")
+    feed_progress(mut p, noise.view_of(), job)
+    assert job.progress() is .None
+    let first = std.bytes.of_str("out_time_us=25")
+    feed_progress(mut p, first.view_of(), job)
+    assert job.progress() is .None
+    let rest = std.bytes.of_str("00000\n")
+    feed_progress(mut p, rest.view_of(), job)
+    assert (job.progress() ?? 0u32) == 250u32
+    let back = std.bytes.of_str("out_time_us=1000\nout_time_us=99999999999999999999\nout_time_us=10000000\n")
+    feed_progress(mut p, back.view_of(), job)
+    assert (job.progress() ?? 0u32) == 250u32
+    let more = std.bytes.of_str("out_time_us=5000000\n")
+    feed_progress(mut p, more.view_of(), job)
+    assert (job.progress() ?? 0u32) == 500u32
+}
+
+test "an unknown duration never reports progress" {
+    let job = file_converter.Job.new()
+    defer file_converter.Job.release(move job)
+    let p = VideoProgress { total_us: 0u64, done_us: 0u64, line: [], broken: false }
+    let text = std.bytes.of_str("out_time_us=5000000\n")
+    feed_progress(mut p, text.view_of(), job)
+    assert job.progress() is .None
+}
+
+test "a child that ignores SIGTERM is killed after the grace period, with its group" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let job = file_converter.Job.new()
+        let asked = std.sync.Shared.new_atomic<u64>(0u64)
+        let args: Vec<str> = []
+        args.push("-c")
+        // The grandchild's own command line is "sleep 3777", so its survival is checked by name.
+        args.push("trap '' TERM; sleep 3777")
+        args.push("fc-escalation-test")
+        let started = std.sys.Clock.now()
+        // A watched job runs the child in its own process group, which is what the kill must reach.
+        file_converter.Job.watch(mut job)
+        let run: Option<RunOutcome> = scope {
+            let stopper = fork {
+                let j = job.share()
+                let s = asked.share()
+                // The stop is requested once the grandchild runs, so the child has set its trap.
+                let reached = file_converter.wait_for_process("^sleep 3777$", 30u64)
+                s.with(|a: std.sync.Atomic<u64>| a.store(std.sys.Clock.now(), .SeqCst))
+                j.request_cancel()
+                j.release()
+                std.sync.Shared.release_atomic(move s)
+                reached
+            }
+            let idle = VideoProgress { total_us: 0u64, done_us: 0u64, line: [], broken: false }
+            let r: Option<RunOutcome> = try {
+                .Some(run_ffmpeg("/bin/sh", args, mut idle, job)?)
+            } catch {
+                file_converter.ConvertError { .. } => .None,
+            }
+            let reached = std.tasks.Task.join_ok(move stopper)
+            assert reached
+            r
+        }
+        assert run is .Some(_)
+        let out = run ?? RunOutcome { status: std.sys.Exit.Unknown, cancelled: false, clean: false, head: [], tail: [] }
+        let finished = std.sys.Clock.now()
+        let stopped_at = asked.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(.SeqCst) })
+        std.sync.Shared.release_atomic(move asked)
+        job.release()
+        assert out.cancelled
+        assert out.status == std.sys.Exit.Signal { number: 9u8 }
+        // After the stop was asked, the child lived the 2 s grace period more, then the group was reaped.
+        assert finished - stopped_at >= 2_000_000_000u64
+        assert finished - stopped_at < 6_000_000_000u64
+        assert finished - started > finished - stopped_at
+        let pg = std.sys.command("/usr/bin/pgrep")
+        std.sys.arg(mut pg, "-f")
+        std.sys.arg(mut pg, "fc-escalation-test")
+        let left = std.sys.run_bytes(pg, 65_536u64)?
+        assert left.status == std.sys.Exit.Code { code: 1u8 }
+        let sleeper = std.sys.command("/usr/bin/pgrep")
+        std.sys.arg(mut sleeper, "-f")
+        std.sys.arg(mut sleeper, "^sleep 3777$")
+        let grandchild = std.sys.run_bytes(sleeper, 65_536u64)?
+        assert grandchild.status == std.sys.Exit.Code { code: 1u8 }
+    }
+}
+
+test "a stop request ends a running ffmpeg conversion and keeps the old output" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // This test needs ffmpeg. A missing ffmpeg fails it, rather than passing it without a check.
+        assert find_ffmpeg().is_some()
+        let program = find_ffmpeg() ?? ""
+        let dir = std.test.TempDir.with_prefix("fc-video-cancel")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input: str = std.test.TempDir.join(dir, "in.mp4")?
+        let output: str = std.test.TempDir.join(dir, "out.mkv")?
+        let gen = std.sys.command(program)
+        let gen_args: Vec<str> = ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=120:size=640x480:rate=25", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30"]
+        for i in 0..gen_args.len() {
+            std.sys.arg(mut gen, gen_args[i].clone())
+        }
+        std.sys.arg(mut gen, input)
+        let made = std.sys.run_bytes(gen, 1_048_576u64)?
+        assert made.status == std.sys.Exit.Code { code: 0u8 }
+        std.sys.Fs.write(output, b"OLD CONTENT")?
+
+        let job = file_converter.Job.new()
+        let asked = std.sync.Shared.new_atomic<u64>(0u64)
+        let failure: Option<str> = .None
+        let _warnings: Vec<str> = []
+        let started = std.sys.Clock.now()
+        let staged_dir: str = dir.path()
+        scope {
+            let stopper = fork {
+                let j = job.share()
+                let s = asked.share()
+                // The stop is requested once ffmpeg is writing its staged output.
+                let reached = file_converter.wait_for_staged_write(staged_dir.clone(), 60u64)
+                s.with(|a: std.sync.Atomic<u64>| a.store(std.sys.Clock.now(), .SeqCst))
+                j.request_cancel()
+                j.release()
+                std.sync.Shared.release_atomic(move s)
+                reached
+            }
+            try {
+                _warnings = file_converter.convert_with(input, output, .Mp4, .Mkv, file_converter.ConvertOptions {}, job)?
+            } catch {
+                file_converter.ConvertError { message } => { failure = .Some(message.clone()) }
+            }
+            let reached = std.tasks.Task.join_ok(move stopper)
+            assert reached
+        }
+        let finished = std.sys.Clock.now()
+        let stopped_at = asked.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(.SeqCst) })
+        std.sync.Shared.release_atomic(move asked)
+        job.release()
+        assert (failure ?? "") == "Cancelled"
+        assert std.sys.Fs.read_text(output)? == "OLD CONTENT"
+        // Only the input and the old output remain: the staging file is gone.
+        assert std.sys.Fs.list(std.path.parent(input)?)?.len() == 2
+        assert finished - stopped_at < 3_000_000_000u64
+        assert finished - started < 10_000_000_000u64
+        let pg = std.sys.command("/usr/bin/pgrep")
+        std.sys.arg(mut pg, "-f")
+        std.sys.arg(mut pg, input)
+        let left = std.sys.run_bytes(pg, 65_536u64)?
+        assert left.status == std.sys.Exit.Code { code: 1u8 }
+    }
+}
+
+test "only a regular input is probed; a FIFO is classified without being opened" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fc-probe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let regular = tmp.join("in.mp4")?
+        let fifo = tmp.join("in.fifo")?
+        std.sys.write_text(regular, "x")?
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut cmd, fifo)
+        let made = std.sys.run_bytes(cmd, 4096u64)?
+        assert made.status == std.sys.Exit.Code { code: 0u8 }
+        assert is_regular_input(regular)
+        assert !is_regular_input(fifo)
+        assert !is_regular_input(tmp.join("missing.mp4")?)
+    }
+}

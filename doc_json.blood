@@ -27,6 +27,8 @@ pub enum Json {
 @derive(Copy)
 struct Jp {
     src: view str
+    /// The conversion's job, checked once per array element and object member.
+    job: view file_converter.Job
     at: u64
     depth: u64
 }
@@ -100,7 +102,11 @@ fn Jp.parse_string(mut p: Jp) -> str fails { JsonError } {
     p.at += 1 // opening quote
     let out = std.bytes.Bytes.new()
     let n = p.src.len()
+    // A long string is checked for a stop request every 4096 bytes, not on every byte.
+    let steps: u64 = 0
     loop {
+        steps += 1
+        if steps % 4096 == 0 && p.job.is_cancelled() { fail JsonError { message: file_converter.CANCELLED } }
         if p.at >= n {
             fail jp_err_at(p.src, p.at, "Unexpected end of input in a string")
         }
@@ -272,6 +278,7 @@ fn Jp.parse_array(mut p: Jp) -> Json fails { JsonError } {
         return .Arr(items)
     }
     loop {
+        if p.job.is_cancelled() { fail JsonError { message: file_converter.CANCELLED } }
         let v = p.parse_value()?
         items.push(v)
         p.skip_ws()
@@ -311,6 +318,7 @@ fn Jp.parse_object(mut p: Jp) -> Json fails { JsonError } {
         return .Obj(entries)
     }
     loop {
+        if p.job.is_cancelled() { fail JsonError { message: file_converter.CANCELLED } }
         p.skip_ws()
         if p.at >= p.src.len() {
             fail jp_err_at(p.src, p.at, "Unexpected end of input in an object")
@@ -381,8 +389,8 @@ fn Jp.parse_value(mut p: Jp) -> Json fails { JsonError } {
 }
 
 /// Parses one JSON document (strict RFC 8259, 127-container depth limit, trailing data rejected).
-pub fn json_parse(src: str) -> Json fails { JsonError } {
-    let p = Jp { src, at: 0, depth: 0 }
+pub fn json_parse(src: str, job: file_converter.Job) -> Json fails { JsonError } {
+    let p = Jp { src, job, at: 0, depth: 0 }
     let v = p.parse_value()?
     p.skip_ws()
     if p.at < p.src.len() {

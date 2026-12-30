@@ -9,21 +9,22 @@ pub fn convert_document(
     from: file_converter.Format,
     to: file_converter.Format,
     verbose: bool,
+    job: file_converter.Job,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     if verbose {
         file_converter.note(true, "Converting ${from.label()} → ${to.label()}: ${input} → ${output}")
     }
     let warnings: Vec<str> = []
     match (from, to) {
-        (.Markdown, .Html) => md_to_html(input, output, verbose)?,
-        (.Markdown, .Pdf) => { warnings = md_to_pdf(input, output, verbose)? }
-        (.Html, .Pdf) => { warnings = html_to_pdf(input, output, verbose)? }
-        (.Html, .Text) => html_to_text(input, output, verbose)?,
-        (.Text, .Html) => text_to_html(input, output, verbose)?,
-        (.Text, .Pdf) => { warnings = text_to_pdf(input, output, verbose)? }
-        (.Csv, .Json) => file_converter.doc.csv_to_json(input, output, verbose)?,
-        (.Csv, .Tsv) => file_converter.doc.csv_to_tsv(input, output, verbose)?,
-        (.Json, .Csv) => file_converter.doc.json_to_csv(input, output, verbose)?,
+        (.Markdown, .Html) => md_to_html(input, output, verbose, job)?,
+        (.Markdown, .Pdf) => { warnings = md_to_pdf(input, output, verbose, job)? }
+        (.Html, .Pdf) => { warnings = html_to_pdf(input, output, verbose, job)? }
+        (.Html, .Text) => html_to_text(input, output, verbose, job)?,
+        (.Text, .Html) => text_to_html(input, output, verbose, job)?,
+        (.Text, .Pdf) => { warnings = text_to_pdf(input, output, verbose, job)? }
+        (.Csv, .Json) => file_converter.doc.csv_to_json(input, output, verbose, job)?,
+        (.Csv, .Tsv) => file_converter.doc.csv_to_tsv(input, output, verbose, job)?,
+        (.Json, .Csv) => file_converter.doc.json_to_csv(input, output, verbose, job)?,
         _ => fail file_converter.convert_error("Unsupported document conversion: ${from.label()} → ${to.label()}"),
     }
     warnings
@@ -202,10 +203,11 @@ fn ascii_lower_cp(c: u32) -> u32 {
     if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
 }
 
-fn doc_scalars(s: str) -> Vec<u32> {
+fn doc_scalars(s: str, job: file_converter.Job) -> Vec<u32> fails { file_converter.ConvertError } {
     let out: Vec<u32> = []
     let i: u64 = 0
     while i < s.len() {
+        if i % 65536 == 0 { job.checkpoint()? }
         let (c, l) = doc_char_at(s, i)
         out.push(c)
         i += l
@@ -232,17 +234,18 @@ fn cps_ascii_ends(cps: Vec<u32>, from: u64, to: u64, pat: str) -> bool {
     true
 }
 
-/// The original's `strip_html_tags`, quirks included.
-pub fn strip_html_tags(html_input: str) -> str {
+/// The original's `strip_html_tags`, quirks included. `job` is checked as the text is scanned.
+pub fn strip_html_tags_with(html_input: str, job: file_converter.Job) -> str fails { file_converter.ConvertError } {
     let out = std.bytes.Bytes.new()
     let n = html_input.len()
 
     // Character boundaries and scalar values of the original string.
-    let cps = doc_scalars(html_input)
+    let cps = doc_scalars(html_input, job)?
     let starts: Vec<u64> = []
     let lens: Vec<u64> = []
     let bi: u64 = 0
     while bi < n {
+        if bi % 65536 == 0 { job.checkpoint()? }
         let (_, l) = doc_char_at(html_input, bi)
         starts.push(bi)
         lens.push(l)
@@ -254,6 +257,7 @@ pub fn strip_html_tags(html_input: str) -> str {
     let in_style = false
     let i: u64 = 0
     while i < len {
+        if i % 65536 == 0 { job.checkpoint()? }
         let c = cps[i]
         if c == 60u32 {
             if cps_ascii_starts(cps, i, "<script") {
@@ -302,6 +306,7 @@ pub fn strip_html_tags(html_input: str) -> str {
     let lines = doc_lines(text)
     let cleaned = std.bytes.Bytes.new()
     for li in 0..lines.len() {
+        if li % 4096 == 0 { job.checkpoint()? }
         if li > 0 { cleaned.push_byte('\n') }
         let (ls, le) = lines[li]
         let (a, b) = doc_trim_bounds(text, ls, le)
@@ -320,12 +325,13 @@ pub fn strip_html_tags(html_input: str) -> str {
 // Plain text to HTML
 // ---------------------------------------------------------------------------
 
-fn text_to_html(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn text_to_html(input: str, output: str, verbose: bool, job: file_converter.Job) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let text = doc_read_utf8(input, "text")?
     let out = std.bytes.Bytes.new()
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<title>Converted Document</title>\n</head>\n<body>\n")
     let lines = doc_lines(text)
     for i in 0..lines.len() {
+        job.checkpoint()?
         let (ls, le) = lines[i]
         if doc_is_blank(text, ls, le) {
             out.push_str("<br>\n")
@@ -346,9 +352,11 @@ fn text_to_html(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.
     file_converter.note(verbose, "Converted text to HTML (${text.len()} chars)")
 }
 
-fn html_to_text(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn html_to_text(input: str, output: str, verbose: bool, job: file_converter.Job) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let html = doc_read_utf8(input, "HTML")?
-    let plain_text = strip_html_tags(html)
+    job.checkpoint()?
+    let plain_text = strip_html_tags_with(html, job)?
+    job.checkpoint()?
     let out = std.bytes.Bytes.new()
     out.push_str(plain_text)
     doc_write_bytes(output, out)?
@@ -360,40 +368,44 @@ fn html_to_text(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.
 // ---------------------------------------------------------------------------
 
 /// Writes plain text as PDF pages; answers the warnings of the PDF writer.
-fn write_plain_pdf(output: str, text: str, verbose: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn write_plain_pdf(output: str, text: str, verbose: bool, job: file_converter.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let lines = doc_lines(text)
-    file_converter.doc.pdf_write(output, text, lines, verbose)?
+    file_converter.doc.pdf_write(output, text, lines, verbose, job)?
 }
 
-fn text_to_pdf(input: str, output: str, verbose: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn text_to_pdf(input: str, output: str, verbose: bool, job: file_converter.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let text = doc_read_utf8(input, "text")?
-    let warnings = write_plain_pdf(output, text, verbose)?
+    let warnings = write_plain_pdf(output, text, verbose, job)?
     file_converter.note(verbose, "Converted text to PDF")
     warnings
 }
 
-fn html_to_pdf(input: str, output: str, verbose: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn html_to_pdf(input: str, output: str, verbose: bool, job: file_converter.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let html = doc_read_utf8(input, "HTML")?
-    let plain_text = strip_html_tags(html)
-    let warnings = write_plain_pdf(output, plain_text, verbose)?
+    job.checkpoint()?
+    let plain_text = strip_html_tags_with(html, job)?
+    job.checkpoint()?
+    let warnings = write_plain_pdf(output, plain_text, verbose, job)?
     file_converter.note(verbose, "Converted HTML to PDF")
     warnings
 }
 
-fn md_to_html(input: str, output: str, verbose: bool) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn md_to_html(input: str, output: str, verbose: bool, job: file_converter.Job) needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let md_content = doc_read_utf8(input, "Markdown")?
-    let html_output = render_markdown(md_content)?
+    let html_output = render_markdown_with(md_content, job)?
     let out = std.bytes.Bytes.new()
     out.push_str(html_output)
     doc_write_bytes(output, out)?
     file_converter.note(verbose, "Converted ${md_content.len()} chars of Markdown to HTML")
 }
 
-fn md_to_pdf(input: str, output: str, verbose: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
+fn md_to_pdf(input: str, output: str, verbose: bool, job: file_converter.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { file_converter.ConvertError } {
     let md_content = doc_read_utf8(input, "Markdown")?
-    let html_output = render_markdown(md_content)?
-    let plain_text = strip_html_tags(html_output)
-    let warnings = write_plain_pdf(output, plain_text, verbose)?
+    let html_output = render_markdown_with(md_content, job)?
+    job.checkpoint()?
+    let plain_text = strip_html_tags_with(html_output, job)?
+    job.checkpoint()?
+    let warnings = write_plain_pdf(output, plain_text, verbose, job)?
     file_converter.note(verbose, "Converted Markdown to PDF (via HTML)")
     warnings
 }
