@@ -1,8 +1,9 @@
-# file-converter
+# Bloodtype — convert images, audio, documents and video
 
-A local file converter for images, audio, documents and video, written in
-[Blood](https://github.com/anomalyco/blood). This is the Blood rewrite of the earlier Rust
-version, which remains in this repository's history at commit `8a2be17`.
+All conversions run locally on this Mac, written in
+[Blood](https://github.com/anomalyco/blood). Bloodtype was called File Converter up to 0.3.0.
+This is the Blood rewrite of the earlier Rust version, which remains in this repository's
+history at commit `8a2be17`.
 
 All conversions except video run in-process with no network calls. Video uses the system `ffmpeg`.
 
@@ -13,11 +14,13 @@ Blood is early pre-alpha, so treat this program the same way.
 Earlier releases ran on macOS 11 and later; this one needs macOS 15. On macOS 11 to 14, stay on
 v0.2.1.
 
-**App.** Download `File-Converter-0.3.0-macOS.zip`, unzip it and drag `File Converter.app` to
-Applications, replacing the old one.
+**App.** Download `Bloodtype-0.4.0-macOS.zip`, unzip it and drag `Bloodtype.app` to
+Applications. Bloodtype is a new app alongside File Converter: it does not replace or remove
+the old one — delete the old app yourself when you no longer need it.
 
-**Command line.** Download `file-convert-v0.3.0-macos-arm64.tar.gz` and unpack it with
-`tar -xzf`.
+**Command line.** Download `bloodtype-v0.4.0-macos-arm64.tar.gz` and unpack it with
+`tar -xzf`. The archive also contains `file-convert`, a symlink to `bloodtype`, so existing
+scripts keep working.
 
 To check a download, put `SHA256SUMS.txt` beside it and run
 `shasum -a 256 --ignore-missing -c SHA256SUMS.txt`.
@@ -33,8 +36,8 @@ past this. Instead:
 Or, if you trust the download, remove the quarantine mark in Terminal:
 
 ```sh
-xattr -dr com.apple.quarantine "/Applications/File Converter.app"   # the app
-xattr -d com.apple.quarantine file-convert                          # the command-line tool
+xattr -dr com.apple.quarantine "/Applications/Bloodtype.app"        # the app
+xattr -d com.apple.quarantine bloodtype                              # the command-line tool
 ```
 
 **Video** also needs `ffmpeg` (`brew install ffmpeg`). It is looked for on `PATH`, then in
@@ -48,7 +51,7 @@ has been tested. The file dialogs use Blood's `ui.desktop`.
 ```sh
 blood pkg fetch
 blood test
-blood build file_converter.main -o file-convert
+blood build file_converter.main -o bloodtype
 ```
 
 To make the release downloads (the app and the command-line archive) from that build:
@@ -60,12 +63,12 @@ sh packaging/package.sh /path/to/new/folder
 ## Use
 
 ```sh
-./file-convert                                  # open the window
-./file-convert list                             # list supported conversions
-./file-convert convert -i photo.png -o photo.jpg -q 85
-./file-convert convert -i data.csv -o data.json
-./file-convert convert -i video.mp4 -o video.webm --crf 18 -v
-./file-convert convert -i mystery.bin -o out.wav -f flac -t wav
+./bloodtype                                  # open the window
+./bloodtype list                             # list supported conversions
+./bloodtype convert -i photo.png -o photo.jpg -q 85
+./bloodtype convert -i data.csv -o data.json
+./bloodtype convert -i video.mp4 -o video.webm --crf 18 -v
+./bloodtype convert -i mystery.bin -o out.wav -f flac -t wav
 ```
 
 | Flag | Description |
@@ -77,6 +80,30 @@ sh packaging/package.sh /path/to/new/folder
 | `-q, --quality <0-100>` | JPEG quality (default 90) |
 | `--crf <VALUE>` | Video CRF (default 23) |
 | `-v, --verbose` | Progress messages on stderr |
+
+Ctrl+C (SIGINT), SIGTERM, SIGHUP (the terminal closing) or SIGQUIT (Ctrl+\) during a conversion
+stops it, leaves any existing output file as it was and exits with status 128 plus the signal's
+number: 130, 143, 129 or 131.
+
+A second stop signal at least one second after the first forces the command to end at once, with
+status 137. It first kills `ffmpeg` and removes this command's own temporary file. Stop signals
+within one second of the first are part of the same request, so one event that delivers two of them
+(a terminal closing sends SIGHUP twice, for example) does not force the exit.
+
+Output to a pipe, device or other special file has no signal handling: Ctrl+C just kills the command,
+as in earlier versions, and may leave a partly written output.
+
+The window itself is dark: Blood's UI package does not follow the macOS appearance setting, so it stays dark in Light Mode.
+
+In the window, **Cancel** (beside the progress) stops the running conversion, and closing the window or pressing Cmd+Q
+cancels it too. A progress bar appears where progress can be measured (most video, and audio other
+than Ogg); otherwise a spinner. After a successful conversion, **Show in Finder** selects the new
+file and **Convert another** starts again. The chosen file is shown by name on its card, and a long
+output path is repeated in shortened form under its field so its file name stays visible. If the
+output file already exists, Bloodtype asks first: **Keep both** saves under the next free name
+(shown on the button, such as `photo 2.jpg`), **Replace existing file** overwrites it, and a
+suggested name that is taken is renumbered automatically. A file created while a conversion is
+running is never overwritten either — the result is saved beside it under a free name.
 
 ## Conversions
 
@@ -98,6 +125,10 @@ Converting a format to itself is refused, including WAV → WAV, as in the origi
 - A damaged or truncated FLAC file is converted as far as possible and reported with a warning;
   the output is then incomplete or wrong in places. Truncation between frames cannot be detected in a
   FLAC file that declares neither its length nor a checksum. Damage in other audio formats is not reported.
+- Cancelling takes effect within about a second, except while the Markdown parser or the image
+  decoder or encoder is running, which finish their step first (about 2 seconds for an 8192×8192
+  image or a 229 MB Markdown file in testing).
+- Files cannot be dragged onto the window: Blood's UI package does not deliver file drops.
 - MP3: free-format streams are refused. MPEG-2.5 is an unofficial extension of the MPEG standard.
 - OGG: Opus, Speex and chained Ogg FLAC are refused.
 - TIFF input: no BigTIFF, no planar layout, no JPEG or fax compression.
@@ -126,7 +157,8 @@ Converting a format to itself is refused, including WAV → WAV, as in the origi
 | `ogg_demux.blood`, `vorbis*.blood` | Ogg and Vorbis decoder |
 | `doc_*.blood`, `pdf_font.blood` | Documents, the PDF writer and font embedding |
 | `video_conv.blood` | Video through `ffmpeg` |
-| `gui.blood` | Window |
+| `gui.blood`, `gui_path.blood` | Window |
+| `job.blood` | Cancellation and progress shared by a conversion and its caller |
 | `packaging/` | App bundle description and release script |
 
 ## Credits and license

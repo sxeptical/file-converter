@@ -8,4 +8,5 @@
 *.obj
 /file_converter
 /file-convert
+/bloodtype
 .DS_Store

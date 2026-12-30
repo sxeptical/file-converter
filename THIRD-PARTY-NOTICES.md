@@ -1,6 +1,6 @@
 # Third-party notices
 
-This file covers the third-party code, data and fonts in the `file-convert` macOS binary and in the
+This file covers the third-party code, data and fonts in the `bloodtype` macOS binary and in the
 source files of this project. The program is written in Blood, which is MIT licensed. Blood's own
 `THIRD-PARTY-NOTICES.md` lists all of its third-party works. Only the entries below apply to what
 this program links or copies.

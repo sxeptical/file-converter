@@ -3,19 +3,19 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDisplayName</key>
-    <string>File Converter</string>
+    <string>Bloodtype</string>
     <key>CFBundleExecutable</key>
-    <string>file-converter</string>
+    <string>bloodtype</string>
     <key>CFBundleIdentifier</key>
     <string>com.steventok.file-converter</string>
     <key>CFBundleName</key>
-    <string>File Converter</string>
+    <string>Bloodtype</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
-    <string>0.3.0</string>
+    <string>0.4.0</string>
     <key>LSArchitecturePriority</key>
     <array>
         <string>arm64</string>
