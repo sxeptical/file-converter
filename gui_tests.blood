@@ -7,6 +7,9 @@ test "defaults match the original window state" {
     assert s.quality == 90u64
     assert s.crf == 23u64
     assert !s.converting
+    assert !s.cancel_requested
+    assert s.progress.is_none()
+    assert s.reveal_path == ""
     assert !s.show_about
     assert s.detected_format.is_none()
     assert s.valid_outputs.is_empty()
@@ -16,6 +19,7 @@ test "defaults match the original window state" {
 fn ready_state() -> State {
     let s = State {}
     apply_detected(mut s, .Mp4)
+    s.file_view = true
     s.input_path = "/tmp/clip.mp4"
     s.output_path = "/tmp/clip.mkv"
     s
@@ -147,15 +151,28 @@ test "outcomes set the original status texts" {
     assert s.status == "Error: boom"
 }
 
-test "status colours match the original" {
+test "status colours match the original, with a neutral one for a cancelled conversion" {
     let s = State {}
-    assert status_color(s) == ui.Color.srgb(60u8, 180u8, 80u8, 1.0)
+    assert status_color_themed(s, .Dark) == ui.Color.srgb(60u8, 180u8, 80u8, 1.0)
     s.status = "Error: nope"
-    assert status_color(s) == ui.Color.srgb(220u8, 80u8, 80u8, 1.0)
+    assert status_color_themed(s, .Dark) == ui.Color.srgb(243u8, 156u8, 76u8, 1.0)
     s.status = "Could not detect format: unknown"
-    assert status_color(s) == ui.Color.srgb(220u8, 80u8, 80u8, 1.0)
+    assert status_color_themed(s, .Dark) == ui.Color.srgb(243u8, 156u8, 76u8, 1.0)
+    s.status = "Cancelled"
+    assert status_color_themed(s, .Dark) == ui.Color.srgb(150u8, 150u8, 150u8, 1.0)
     s.converting = true
-    assert status_color(s) == ui.Color.srgb(100u8, 160u8, 255u8, 1.0)
+    assert status_color_themed(s, .Dark) == ui.Color.srgb(231u8, 84u8, 110u8, 1.0)
+}
+
+test "a cancelled outcome reads Cancelled, not an error, and clears the progress" {
+    let s = ready_state()
+    assert begin_conversion(mut s)
+    s.progress = .Some(500u32)
+    apply_outcome(mut s, ConvertOutcome { ok: false, output: "", error: file_converter.CANCELLED })
+    assert !s.converting
+    assert s.status == "Cancelled"
+    assert s.progress.is_none()
+    assert s.reveal_path == ""
 }
 
 test "slider messages clamp to their ranges" {
@@ -171,34 +188,164 @@ test "slider messages clamp to their ranges" {
     }
 }
 
-fn on_for_scene(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, ui.desktop.Host } {
+test "Cancel is accepted once while converting, after the first poll, and does nothing otherwise" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let cmds = ui.Cmds.new<Msg>()
+        let idle = ready_state()
+        update(mut idle, .CancelClicked, mut cmds)
+        assert !idle.cancel_requested
+        assert idle.status == "Detected: MP4 (Video)"
+        let s = ready_state()
+        assert begin_conversion(mut s)
+        // Before the first poll a Cancel click is ignored: a double-click on Convert lands
+        // its second click where Cancel now sits, and must not cancel its own conversion.
+        update(mut s, .CancelClicked, mut cmds)
+        assert !s.cancel_requested
+        assert s.status == "Converting..."
+        update(mut s, .PollResult, mut cmds)
+        assert s.cancel_armed
+        update(mut s, .CancelClicked, mut cmds)
+        assert s.cancel_requested
+        assert s.converting
+        assert s.status == "Cancelling…"
+        update(mut s, .CancelClicked, mut cmds)
+        assert s.cancel_requested
+        assert s.status == "Cancelling…"
+    }
+}
+
+test "sync_job forwards a Cancel request once and copies measured progress" {
+    let s = ready_state()
+    assert begin_conversion(mut s)
+    // Started, as `start_pending` leaves it: nothing is queued any more.
+    s.job = .None
+    let active = file_converter.Job.new()
+    sync_job(mut s, active)
+    assert s.progress.is_none()
+    active.set_progress(1u64, 4u64)
+    sync_job(mut s, active)
+    assert s.progress is .Some(p) && p == 250u32
+    s.cancel_requested = true
+    sync_job(mut s, active)
+    assert active.is_cancelled()
+    assert !s.cancel_requested
+    active.release()
+}
+
+fn laid_out(app: State, width: f32, height: f32) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, width, height)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+    w
+}
+
+test "the converting row shows a spinner until progress is measured, then a bar and percentage" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let slot = ui.key("root").child("main").child("footer").child("status_slot").child("progress_row")
+        let buttons = ui.key("root").child("main").child("footer").child("convert_row")
+        let app = ready_state()
+        assert begin_conversion(mut app)
+        let w = laid_out(app, 560.0, 500.0)
+        assert w.rect_of(slot.child("spinner")).is_some()
+        assert w.rect_of(slot.child("progress")).is_none()
+        assert w.rect_of(slot.child("cancel_btn")).is_some()
+        app.progress = .Some(250u32)
+        let measured = laid_out(app, 560.0, 500.0)
+        assert measured.rect_of(slot.child("spinner")).is_none()
+        assert measured.rect_of(slot.child("progress")).is_some()
+        assert measured.a11y.speak(slot.child("progress_pct")).contains("25%")
+        let long_conv = long_result_state()
+        assert begin_conversion(mut long_conv)
+        let conv_w = laid_out(long_conv, 560.0, 500.0)
+        assert conv_w.a11y.speak(ui.key("root").child("main").child("body").child("file_body").child("save_section").child("output_field_stack").child("output_field")).contains(long_conv.output_path.clone())
+        let idle = laid_out(ready_state(), 560.0, 500.0)
+        assert idle.rect_of(slot.child("cancel_btn")).is_none()
+        assert idle.rect_of(slot.child("spinner")).is_none()
+        let _buttons = buttons
+    }
+}
+
+test "Show in Finder appears after a written file, and goes after errors, cancels and input changes" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let row = ui.key("root").child("main").child("footer").child("convert_row")
+        let s = ready_state()
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "" })
+        assert s.reveal_path == "/tmp/clip.mkv"
+        assert laid_out(s, 560.0, 500.0).rect_of(row.child("reveal_btn")).is_some()
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "", warning: "approximate" })
+        assert laid_out(s, 560.0, 500.0).rect_of(row.child("reveal_btn")).is_some()
+        apply_outcome(mut s, ConvertOutcome { ok: false, output: "", error: "boom" })
+        assert s.reveal_path == ""
+        assert laid_out(s, 560.0, 500.0).rect_of(row.child("reveal_btn")).is_none()
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "" })
+        apply_typed_input(mut s, "/tmp/other.png")
+        assert s.reveal_path == ""
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "" })
+        select_output(mut s, .Webm)
+        assert s.reveal_path == ""
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "" })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .QualityChanged { value: 40.0 }, mut cmds)
+        assert s.reveal_path == ""
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "" })
+        assert begin_conversion(mut s)
+        assert s.reveal_path == ""
+    }
+}
+
+test "Show in Finder reveals the written file by its absolute path, or reports that it is gone" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-reveal")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let out = std.test.TempDir.join(dir, "clip.mkv")?
+        std.sys.write_text(out, "not really video")?
+        let s = ready_state()
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: out.clone(), error: "" })
+        show_output(mut s)
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files() == [out.clone()]
+        assert s.status == "Conversion complete: ${out}"
+        let gone = std.test.TempDir.join(dir, "gone.mkv")?
+        let t = ready_state()
+        apply_outcome(mut t, ConvertOutcome { ok: true, output: gone.clone(), error: "" })
+        show_output(mut t)
+        assert t.status == "Error: the file is no longer there: ${gone}"
+        assert t.reveal_path == ""
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files().len() == 1u64
+    }
+}
+
+fn click(mut w: ui.Scene<Msg>, mut app: State, mut sh: ui.Window, id: ui.Id) needs { std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    w.input_with(mut app, .Activate { id }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+}
+
+fn on_for_scene(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
     update(mut s, move m, mut c)
     move c
 }
 
-fn click(mut w: ui.Scene<Msg>, mut app: State, mut sh: ui.Window, id: ui.Id) needs { std.sys.Fs, ui.desktop.Host } {
-    w.input_with(mut app, .Activate { id }, draw_state, on_for_scene)
-    let text = ui.OutlineText {}
-    let _ = w.step_with(app, mut sh, text, draw_state)
-}
-
-test "headless window draws the form and toggles the About dialog" {
+test "headless window draws the choose state and toggles the About dialog" {
     provide { std.sys.Host, ui.desktop.Host.Memory } {
-        let w = ui.Scene.open<Msg>(256, 720.0, 520.0)
+        let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
         let sh = ui.Window.headless(.Dark)
         let app = State {}
         let text = ui.OutlineText {}
-        let _ = w.step_with(app, mut sh, text, draw_state)
+        let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
         let root = ui.key("root")
-        assert w.a11y.speak(root.child("main").child("header").child("title")).contains("File Converter")
-        assert w.a11y.speak(root.child("main").child("body").child("input_row").child("input_label")).contains("Input:")
-        assert w.a11y.speak(root.child("main").child("body").child("output_row").child("output_label")).contains("Output:")
+        assert w.a11y.speak(root.child("main").child("header").child("title")).contains("Bloodtype")
+        let choose = root.child("main").child("body").child("empty_body").child("empty_middle").child("choose_group")
+        assert w.a11y.speak(choose.child("choose_title")).contains("Choose a file to convert")
+        assert w.a11y.speak(choose.child("browse_input")).contains("Choose a file")
+        assert w.rect_of(choose.child("choose_path_row").child("choose_path_box")).is_some()
+        assert w.rect_of(root.child("main").child("footer").child("convert_row")).is_none()
         let app2 = State {}
         click(mut w, mut app2, mut sh, root.child("main").child("header").child("about_btn"))
         assert app2.show_about
         let about_title = root.child("about_dialog").child("center").child("middle").child("panel").child("title")
-        assert w.a11y.speak(about_title).contains("About File Converter")
-        assert w.a11y.speak(root.child("about_dialog").child("center").child("middle").child("panel").child("about_title")).contains("File Converter v0.3.0")
+        assert w.a11y.speak(about_title).contains("About Bloodtype")
+        assert w.a11y.speak(root.child("about_dialog").child("center").child("middle").child("panel").child("about_version")).contains("Version 0.4.0")
     }
 }
 
@@ -215,63 +362,63 @@ fn make_clip(move path: str) -> bool needs { std.sys.Process } {
     }
 }
 
-fn drive_headless_conversion(input: str, output: str) -> (str, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl } {
+/// Waits (bounded) until the worker's outcome has been applied to `app`.
+fn await_outcome(mut app: State, slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) needs { std.tasks.Tasks } {
+    let tries: u64 = 0u64
+    while app.converting && tries < 400u64 {
+        poll_slot(mut app, slot)
+        if app.converting {
+            let slept = try {
+                std.tasks.sleep(std.time.millis(50))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false
+            }
+            if !slept {
+                tries += 1u64
+            }
+        }
+        tries += 1u64
+    }
+}
+
+fn drive_headless_conversion(input: str, output: str) -> (str, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, std.sys.Clock, std.tasks.Tasks, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl } {
     scope {
-        let ch: std.sync.Channel<ConvertJob> = std.sync.Channel.new<ConvertJob>(4u64)
+        let ch: std.sync.Channel<ConvertRequest> = std.sync.Channel.new<ConvertRequest>(4u64)
         let sink = ch.sink()
         let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
             std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
         let worker = fork {
             job_loop(ch, slot.share())
         }
-        let w = ui.Scene.open<Msg>(256, 720.0, 520.0)
+        let active = file_converter.Job.new()
+        let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
         let sh = ui.Window.headless(.Dark)
         let app = State {}
         let text = ui.OutlineText {}
-        let _ = w.step_with(app, mut sh, text, draw_state)
+        let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
         let root = ui.key("root")
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([input.clone()]))
         ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(output.clone()))
-        click(mut w, mut app, mut sh, root.child("main").child("body").child("input_row").child("browse_input"))
-        click(mut w, mut app, mut sh, root.child("main").child("body").child("output_row").child("browse_output"))
-        click(mut w, mut app, mut sh, root.child("main").child("body").child("convert_row").child("convert_btn"))
-        clear_slot(slot)
-        let job_opt = take_pending_job(mut app)
-        match move job_opt {
-            .Some(job) => {
-                let _sent = sink.send(move job)
-            }
-            .None => {}
-        }
-        let tries: u64 = 0u64
-        while app.converting && tries < 200u64 {
-            poll_slot(mut app, slot)
-            if app.converting {
-                let slept = try {
-                    std.tasks.sleep(std.time.millis(50))?
-                    true
-                } catch {
-                    std.tasks.Cancelled { .. } => false
-                }
-                if !slept {
-                    tries += 1u64
-                }
-            }
-            tries += 1u64
-        }
+        click(mut w, mut app, mut sh, root.child("main").child("body").child("empty_body").child("empty_middle").child("choose_group").child("browse_input"))
+        click(mut w, mut app, mut sh, root.child("main").child("body").child("file_body").child("save_section").child("save_head").child("browse_output"))
+        click(mut w, mut app, mut sh, root.child("main").child("footer").child("convert_row").child("convert_btn"))
+        start_pending(mut app, sink, mut active, slot)
+        await_outcome(mut app, slot)
         let status = app.status.clone()
         sink.close()
         let _joined = std.tasks.Task.join(move worker)
-        std.sync.Channel.release(move ch)
+        std.sync.Channel.close_drain(move ch, |move req: ConvertRequest| { drop_request(move req) })
         std.sync.Shared.release_mutex(move slot)
         sink.release()
+        active.release()
         let exists = try { std.sys.Fs.exists(output)? } catch { std.sys.IoError { .. } => false }
         (status, exists)
     }
 }
 
 test "clicking through Browse, Save As and Convert converts mp4 to mkv" {
-    provide { std.sys.Host, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = std.test.TempDir.with_prefix("fc-gui-test")?
         defer std.test.TempDir.close_quiet(move dir)
         let input = std.test.TempDir.join(dir, "clip.mp4")?
@@ -283,5 +430,1309 @@ test "clicking through Browse, Save As and Convert converts mp4 to mkv" {
         let (status, exists) = drive_headless_conversion(input, output)
         assert status == "Conversion complete: ${output}"
         assert exists
+    }
+}
+
+test "sync_job copies progress only for the conversion in flight" {
+    provide { std.sys.Host } {
+        let active = file_converter.Job.new()
+        active.set_progress(1u64, 2u64)
+        // In flight: running, nothing queued.
+        let running = ready_state()
+        assert begin_conversion(mut running)
+        running.job = .None
+        sync_job(mut running, active)
+        assert (running.progress ?? 0u32) == 500u32
+        // A queued job that has not started yet keeps the bar cleared.
+        let queued = ready_state()
+        assert begin_conversion(mut queued)
+        queued.progress = .None
+        sync_job(mut queued, active)
+        assert queued.progress.is_none()
+        // Once the outcome is applied, the finished job's figures do not come back.
+        let done = ready_state()
+        assert begin_conversion(mut done)
+        done.job = .None
+        sync_job(mut done, active)
+        apply_outcome(mut done, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "" })
+        sync_job(mut done, active)
+        assert done.progress.is_none()
+        active.release()
+    }
+}
+
+test "a new conversion's first frame shows no progress from the conversion before it" {
+    provide { std.sys.Host } {
+        let app = ready_state()
+        assert begin_conversion(mut app)
+        // What the previous conversion's last poll left on screen.
+        app.progress = .Some(900u32)
+        let ch: std.sync.Channel<ConvertRequest> = std.sync.Channel.new<ConvertRequest>(4u64)
+        let sink = ch.sink()
+        let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
+            std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
+        let active = file_converter.Job.new()
+        start_pending(mut app, sink, mut active, slot)
+        assert app.progress.is_none()
+        assert active.progress().is_none()
+        // Nothing runs the queued request: drain it, so its share of the job is released.
+        sink.close()
+        std.sync.Channel.close_drain(move ch, |move req: ConvertRequest| { drop_request(move req) })
+        std.sync.Shared.release_mutex(move slot)
+        sink.release()
+        active.release()
+    }
+}
+
+/// Runs one queued conversion on the worker the way `run_gui` does, and returns the window state
+/// once its outcome is applied. `pre_cancel` cancels the request before the worker sees it;
+/// `cancel_after` cancels only after the outcome is in, which must not change it.
+priv fn run_queued(input: str, output: str, pre_cancel: bool, cancel_after: bool) -> State needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    let app = ready_state()
+    app.input_path = input.clone()
+    app.output_path = output.clone()
+    // Setup stays outside `scope`, so no assertion can leave the linear channel unconsumed.
+    let _started = begin_conversion(mut app)
+    scope {
+        let ch: std.sync.Channel<ConvertRequest> = std.sync.Channel.new<ConvertRequest>(4u64)
+        let sink = ch.sink()
+        let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
+            std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
+        let worker = fork {
+            job_loop(ch, slot.share())
+        }
+        let control = file_converter.Job.new()
+        if pre_cancel {
+            control.request_cancel()
+        }
+        match take_pending_job(mut app) {
+            .Some(job) => queue_request(sink, move job, control.share())
+            .None => {}
+        }
+        await_outcome(mut app, slot)
+        if cancel_after {
+            control.request_cancel()
+        }
+        control.release()
+        sink.close()
+        let _joined = std.tasks.Task.join(move worker)
+        std.sync.Channel.close_drain(move ch, |move req: ConvertRequest| { drop_request(move req) })
+        std.sync.Shared.release_mutex(move slot)
+        sink.release()
+        app
+    }
+}
+
+test "a conversion cancelled before the worker runs writes nothing and reads Cancelled" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-cancel")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "clip.mp4")?
+        let output = std.test.TempDir.join(dir, "clip.mkv")?
+        assert file_converter.video.find_ffmpeg().is_some()
+        assert make_clip(input.clone())
+        let app = run_queued(input, output, true, false)
+        assert app.status == "Cancelled"
+        assert !app.converting
+        assert app.reveal_path == ""
+        let exists = try { std.sys.Fs.exists(output)? } catch { std.sys.IoError { .. } => true }
+        assert !exists
+    }
+}
+
+test "a cancel requested after the outcome is applied changes nothing" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-late")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "clip.mp4")?
+        let output = std.test.TempDir.join(dir, "clip.mkv")?
+        assert file_converter.video.find_ffmpeg().is_some()
+        assert make_clip(input.clone())
+        let app = run_queued(input, output, false, true)
+        assert app.status == "Conversion complete: ${output}"
+        assert app.reveal_path == output
+        let exists = try { std.sys.Fs.exists(output)? } catch { std.sys.IoError { .. } => false }
+        assert exists
+    }
+}
+
+test "quitting cancels the conversion and everything queued behind it, and the worker exits" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-quit")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "clip.mp4")?
+        let first = std.test.TempDir.join(dir, "first.mkv")?
+        let second = std.test.TempDir.join(dir, "second.mkv")?
+        assert file_converter.video.find_ffmpeg().is_some()
+        assert make_clip(input.clone())
+        scope {
+            let ch: std.sync.Channel<ConvertRequest> = std.sync.Channel.new<ConvertRequest>(4u64)
+            let sink = ch.sink()
+            let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
+                std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
+            let worker = fork {
+                job_loop(ch, slot.share())
+            }
+            let active = file_converter.Job.new()
+            // Two requests share the one Job, as queued work does while a single conversion runs.
+            queue_request(sink, ConvertJob { input: input.clone(), output: first.clone(), from: .Mp4, to: .Mkv }, active.share())
+            queue_request(sink, ConvertJob { input: input.clone(), output: second.clone(), from: .Mp4, to: .Mkv }, active.share())
+            // What `run_gui` does on quit: cancel, close, wait for the worker, release everything.
+            active.request_cancel()
+            sink.close()
+            let _joined = std.tasks.Task.join(move worker)
+            std.sync.Channel.close_drain(move ch, |move req: ConvertRequest| { drop_request(move req) })
+            std.sync.Shared.release_mutex(move slot)
+            sink.release()
+            active.release()
+        }
+        let first_exists = try { std.sys.Fs.exists(first)? } catch { std.sys.IoError { .. } => true }
+        let second_exists = try { std.sys.Fs.exists(second)? } catch { std.sys.IoError { .. } => true }
+        assert !first_exists
+        assert !second_exists
+    }
+}
+
+/// A finished conversion with long paths and a long warning: the worst case for the window.
+fn long_result_state() -> State {
+    let long_dir = "/Users/steve/Documents/Projects/converter/a/very/long/path/that/keeps/going/and/going"
+    let s = ready_state()
+    s.input_path = "${long_dir}/final-export-2026-version-three-with-a-long-name.mp4"
+    s.output_path = "${long_dir}/final-export-2026-version-three-with-a-long-name.mkv"
+    let written = s.output_path.clone()
+    apply_outcome(mut s, ConvertOutcome {
+        ok: true
+        output: written
+        error: ""
+        warning: "The source had a variable frame rate and the output was re-timed; some audio samples at the very end were dropped because the stream ended early. Check the result before you rely on it for anything important."
+    })
+    s
+}
+
+test "the window fits the 480x480 minimum with long paths, a long warning and Show in Finder" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = long_result_state()
+        let w = laid_out(s, 480.0, 480.0)
+        assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
+        let root = ui.key("root")
+        let footer = root.child("main").child("footer")
+        if w.rect_of(footer.child("status_slot").child("status_area").child("status_card")) is .Some(r) {
+            assert ui.Rect.bottom(r) <= 480.0
+        } else {
+            assert false
+        }
+        let body = root.child("main").child("body").child("file_body")
+        assert w.rect_of(body.child("file_card").child("file_card_row").child("card_actions").child("browse_input")).is_some()
+        assert w.rect_of(body.child("save_section").child("save_head").child("browse_output")).is_some()
+        assert w.a11y.speak(body.child("save_section").child("output_field_stack").child("output_field")).contains(s.output_path.clone())
+        assert w.rect_of(footer.child("convert_row").child("reveal_btn")).is_some()
+        assert w.a11y.speak(footer.child("status_slot").child("status_area").child("status_card").child("status_row").child("status_texts").child("status_body_scroll").child("status_body")).contains("Check the result")
+    }
+}
+
+test "the window fits the 560x484 default with the same long result and nothing is squeezed" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let w = laid_out(long_result_state(), 560.0, 484.0)
+        assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
+        let scroll = ui.key("root").child("main").child("footer").child("status_slot").child("status_area").child("status_card")
+        if w.rect_of(scroll) is .Some(r) {
+            assert ui.Rect.bottom(r) <= 484.0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "the converting row with a progress bar and Cancel fits the minimum size" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let app = long_result_state()
+        assert begin_conversion(mut app)
+        app.progress = .Some(640u32)
+        let w = laid_out(app, 480.0, 480.0)
+        assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
+        let slot = ui.key("root").child("main").child("footer").child("status_slot")
+        assert w.rect_of(slot.child("progress_row").child("progress")).is_some()
+        assert w.a11y.speak(slot.child("progress_row").child("progress_pct")).contains("64%")
+        assert w.rect_of(slot.child("status_row").child("cancel_btn")).is_some()
+    }
+}
+
+fn layout_state(name: str) -> State {
+    if name == "empty" {
+        return State {}
+    }
+    if name == "image" {
+        let s = State {}
+        apply_detected(mut s, .Png)
+        s.file_view = true
+        s.input_path = "/Users/steve/Pictures/cat-photo.png"
+        s.output_path = "/Users/steve/Pictures/cat-photo.jpg"
+        s.input_size = .Some(2457300u64)
+        return s
+    }
+    if name == "video" {
+        return ready_state()
+    }
+    if name == "long" {
+        return long_result_state()
+    }
+    let s = ready_state()
+    if name == "converting-progress" {
+        let _started = begin_conversion(mut s)
+        s.progress = .Some(640u32)
+        return s
+    }
+    if name == "converting-spinner" {
+        let _started = begin_conversion(mut s)
+        return s
+    }
+    if name == "error" {
+        apply_outcome(mut s, ConvertOutcome { ok: false, output: "", error: "boom" })
+        return s
+    }
+    if name == "cancelled" {
+        apply_outcome(mut s, ConvertOutcome { ok: false, output: "", error: file_converter.CANCELLED })
+        return s
+    }
+    if name == "about" {
+        s.show_about = true
+        return s
+    }
+    s
+}
+
+test "every state fits the 480x480 minimum and clears the traffic-light area" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        for name in ["empty", "image", "video", "long", "converting-progress", "converting-spinner", "error", "cancelled", "about"] {
+            let w = laid_out(layout_state(name), 480.0, 480.0)
+            assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
+            let root = ui.key("root")
+            if w.rect_of(root.child("main").child("header").child("title")) is .Some(r) {
+                assert r.y + 0.5 >= 32.0
+                assert r.x + 0.5 >= 20.0
+            } else {
+                assert false
+            }
+            if w.rect_of(root.child("main").child("footer")) is .Some(r) {
+                assert ui.Rect.bottom(r) <= 480.0
+            } else {
+                assert false
+            }
+            if name == "about" {
+                if w.rect_of(root.child("about_dialog").child("center").child("middle").child("panel")) is .Some(r) {
+                    assert r.x + r.w <= 480.0
+                    assert ui.Rect.bottom(r) <= 480.0
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "choosing a file suggests the output beside it until the user chooses one" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = State {}
+        apply_input_path(mut s, "/tmp/clip.mp4")
+        assert s.output_path == "/tmp/clip.mkv"
+        assert s.output_suggested
+        apply_output_path(mut s, "/tmp/custom.webm")
+        assert !s.output_suggested
+        apply_input_path(mut s, "/tmp/other.mp4")
+        assert s.output_path == "/tmp/custom.webm"
+        let t = State {}
+        apply_typed_input(mut t, "/tmp/photo.png")
+        assert t.output_path == "/tmp/photo.jpg"
+        assert t.output_suggested
+    }
+}
+
+test "a typed path records the file size; sizes and names format compactly" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-size")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.test.TempDir.join(dir, "pic.png")?
+        std.sys.write_text(path, "abc")?
+        let s = State {}
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .InputChanged { value: path.clone() }, mut cmds)
+        assert s.input_size == .Some(3u64)
+    }
+    assert format_size(0u64) == "0 B"
+    assert format_size(512u64) == "512 B"
+    assert format_size(1024u64) == "1 KB"
+    assert format_size(1536u64) == "1.5 KB"
+    assert format_size(2457300u64) == "2.3 MB"
+    assert format_size(1073741824u64) == "1 GB"
+    assert base_name("/a/b/c.png") == "c.png"
+    assert base_name("c.png") == "c.png"
+    assert base_name("") == ""
+}
+
+test "Convert another returns to the choose state, keeping quality choices" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = ready_state()
+        s.quality = 42u64
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "" })
+        assert s.reveal_path == "/tmp/clip.mkv"
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .ConvertAnother, mut cmds)
+        assert s.input_path == ""
+        assert s.output_path == ""
+        assert s.reveal_path == ""
+        assert s.detected_format.is_none()
+        assert s.status == ""
+        assert !s.converting
+        assert s.quality == 42u64
+        assert !can_convert(s)
+    }
+}
+
+test "status colours hold contrast in the light theme" {
+    let s = State {}
+    assert status_color_themed(s, .Light) == ui.Color.srgb(24u8, 120u8, 52u8, 1.0)
+    s.status = "Error: x"
+    assert status_color_themed(s, .Light) == ui.Color.srgb(166u8, 83u8, 11u8, 1.0)
+    s.status = "Warning: x"
+    assert status_color_themed(s, .Light) == ui.Color.srgb(146u8, 90u8, 0u8, 1.0)
+    s.status = "Cancelled"
+    assert status_color_themed(s, .Light) == ui.Color.srgb(82u8, 82u8, 91u8, 1.0)
+    s.converting = true
+    assert status_color_themed(s, .Light) == ui.Color.srgb(163u8, 22u8, 58u8, 1.0)
+}
+
+test "the file card names the chosen file with its type and a Change action" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let w = laid_out(ready_state(), 560.0, 500.0)
+        let card = ui.key("root").child("main").child("body").child("file_body").child("file_card").child("file_card_row")
+        assert w.a11y.speak(card.child("file_texts").child("file_name")).contains("clip.mp4")
+        assert w.a11y.speak(card.child("file_texts").child("file_meta")).contains("MP4")
+        assert w.a11y.speak(card.child("card_actions").child("browse_input")).contains("Change")
+    }
+}
+
+test "format segments show only valid targets, mark the selection and pick on activate" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let w = laid_out(ready_state(), 560.0, 500.0)
+        let segs = ui.key("root").child("main").child("body").child("file_body").child("format_section").child("format_segments")
+        assert w.a11y.speak(segs.child("MKV")).contains("selected")
+        assert !w.a11y.speak(segs.child("WebM")).contains("selected")
+        assert w.rect_of(segs.child("PNG")).is_none()
+        let app = ready_state()
+        let sh = ui.Window.headless(.Dark)
+        click(mut w, mut app, mut sh, segs.child("WebM"))
+        assert app.selected_output is .Some(.Webm)
+        assert app.output_path == "/tmp/clip.webm"
+    }
+}
+
+test "the quality slider's action steps the value" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = State {}
+        apply_detected(mut s, .Png)
+        s.file_view = true
+        s.input_path = "/tmp/a.png"
+        s.output_path = "/tmp/a.jpg"
+        let w = laid_out(s, 560.0, 500.0)
+        let action = ui.key("root").child("main").child("body").child("file_body").child("options_slot").child("options_row").child("quality_slider").child("action")
+        assert w.rect_of(action).is_some()
+        let app = State {}
+        apply_detected(mut app, .Png)
+        app.file_view = true
+        app.input_path = "/tmp/a.png"
+        app.output_path = "/tmp/a.jpg"
+        let sh = ui.Window.headless(.Dark)
+        click(mut w, mut app, mut sh, action)
+        assert app.quality == 91u64
+    }
+}
+
+test "a disabled Convert is a dimmed button that does nothing" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = ready_state()
+        s.output_path = ""
+        assert !can_convert(s)
+        let w = laid_out(s, 560.0, 500.0)
+        let btn = ui.key("root").child("main").child("footer").child("convert_row").child("convert_btn")
+        let .Some(sem) = w.a11y.node(btn) else { assert false; return }
+        assert sem.role is .Button
+        assert (sem.flags & ui.DISABLED) != 0u8
+        assert w.a11y.speak(btn).contains("Convert")
+        assert w.a11y.speak(btn).contains("dimmed")
+        let app = ready_state()
+        app.output_path = ""
+        let sh = ui.Window.headless(.Dark)
+        let .Some(r) = w.rect_of(btn) else { assert false; return }
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        w.input_with(mut app, .Down { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Up { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        click(mut w, mut app, mut sh, btn)
+        assert !app.converting
+        assert app.job.is_none()
+    }
+}
+
+test "a cancelled conversion reads Cancelled in the status slot" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = ready_state()
+        assert begin_conversion(mut s)
+        apply_outcome(mut s, ConvertOutcome { ok: false, output: "", error: file_converter.CANCELLED })
+        let w = laid_out(s, 560.0, 500.0)
+        let status = ui.key("root").child("main").child("footer").child("status_slot").child("status_area").child("status_scroll").child("status")
+        assert w.a11y.speak(status).contains("Cancelled")
+        assert w.rect_of(ui.key("root").child("main").child("footer").child("convert_row").child("convert_btn")).is_some()
+    }
+}
+
+fn csv_state(input: str, output: str) -> State {
+    let s = State {}
+    apply_detected(mut s, .Csv)
+    s.file_view = true
+    s.input_path = input.clone()
+    s.output_path = output.clone()
+    s
+}
+
+test "agreement to replace is cleared by input, format and path changes" {
+    let s = ready_state()
+    s.replace_agreed_path = "/tmp/clip.mkv"
+    select_output(mut s, .Webm)
+    assert s.replace_agreed_path == ""
+    s.replace_agreed_path = s.output_path.clone()
+    s.show_replace = true
+    apply_output_path(mut s, "/tmp/other.mkv")
+    assert s.replace_agreed_path == ""
+    assert !s.show_replace
+    s.replace_agreed_path = "/tmp/other.mkv"
+    apply_typed_input(mut s, "/tmp/new.png")
+    assert s.replace_agreed_path == ""
+    let t = ready_state()
+    t.replace_agreed_path = "/tmp/clip.mkv"
+    apply_detect_failed(mut t, "nope")
+    assert t.output_path == ""
+    assert !t.output_suggested
+}
+
+test "request_convert begins keep-existing, confirms, renames a taken suggestion, or refuses a folder" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-agree")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        // Absent output: begins in keep-existing mode, no confirmation.
+        let s = csv_state(input.clone(), out.clone())
+        assert request_convert(mut s)
+        assert s.converting
+        assert !s.show_replace
+        assert s.job is .Some(j) && j.keep_existing
+        // Existing output the user typed: confirmation, no job.
+        std.sys.write_text(out.clone(), "old")?
+        let typed = csv_state(input.clone(), out.clone())
+        assert !request_convert(mut typed)
+        assert typed.show_replace
+        assert typed.keep_both_name == "out 2.json"
+        assert !typed.converting
+        assert typed.job.is_none()
+        // Existing output the app suggested: renamed to the next free name shown first,
+        // and only the following click begins.
+        let suggested = csv_state(input.clone(), out.clone())
+        suggested.output_suggested = true
+        assert !request_convert(mut suggested)
+        assert !suggested.converting
+        assert suggested.output_path == std.test.TempDir.join(dir, "out 2.json")?
+        assert request_convert(mut suggested)
+        assert suggested.converting
+        assert suggested.job is .Some(j) && j.keep_existing
+        // Agreed output: begins in replace mode and consumes the agreement.
+        let agreed = csv_state(input.clone(), out.clone())
+        agreed.replace_agreed_path = out.clone()
+        assert request_convert(mut agreed)
+        assert agreed.job is .Some(j) && !j.keep_existing
+        assert agreed.replace_agreed_path == ""
+        // A folder at the output is refused without a confirmation.
+        let folder = std.test.TempDir.join(dir, "folder.json")?
+        std.sys.Fs.make_dir_all(folder.clone())?
+        let dir_state = csv_state(input.clone(), folder.clone())
+        assert !request_convert(mut dir_state)
+        assert dir_state.status.starts_with("Error: the output path is a folder")
+        assert !dir_state.show_replace
+        assert !dir_state.converting
+    }
+}
+
+test "a Save dialog return agrees only when the file existed as the dialog returned" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-save")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let existing = std.test.TempDir.join(dir, "existing.json")?
+        std.sys.write_text(existing.clone(), "old")?
+        let absent = std.test.TempDir.join(dir, "absent.json")?
+        let s = csv_state(input.clone(), absent.clone())
+        let cmds = ui.Cmds.new<Msg>()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(existing.clone()))
+        update(mut s, .BrowseOutput, mut cmds)
+        assert s.output_path == existing
+        assert s.replace_agreed_path == existing
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(absent.clone()))
+        update(mut s, .BrowseOutput, mut cmds)
+        assert s.output_path == absent
+        assert s.replace_agreed_path == ""
+    }
+}
+
+test "Replace begins in replace mode, Keep both renames and begins keep-existing, Cancel dismisses" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-replace")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        std.sys.write_text(out.clone(), "old")?
+        let cmds = ui.Cmds.new<Msg>()
+        let s = csv_state(input.clone(), out.clone())
+        s.show_replace = true
+        update(mut s, .ReplaceClicked, mut cmds)
+        assert s.converting
+        assert !s.show_replace
+        assert s.job is .Some(j) && !j.keep_existing
+        assert s.replace_agreed_path == ""
+        let kept = csv_state(input.clone(), out.clone())
+        kept.show_replace = true
+        update(mut kept, .KeepBothClicked, mut cmds)
+        assert kept.converting
+        assert kept.output_path == std.test.TempDir.join(dir, "out 2.json")?
+        assert !kept.output_suggested
+        assert kept.job is .Some(j) && j.keep_existing
+        let cancelled = csv_state(input.clone(), out.clone())
+        cancelled.show_replace = true
+        update(mut cancelled, .ReplaceCancelClicked, mut cmds)
+        assert !cancelled.show_replace
+        assert !cancelled.converting
+        assert cancelled.job.is_none()
+    }
+}
+
+test "a file appearing after Convert is kept and the result saved beside it" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-appear")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        let app = csv_state(input.clone(), out.clone())
+        assert request_convert(mut app)
+        assert app.job is .Some(j) && j.keep_existing
+        // The output appears while the conversion is under way.
+        std.sys.write_text(out.clone(), "precious")?
+        scope {
+            let ch: std.sync.Channel<ConvertRequest> = std.sync.Channel.new<ConvertRequest>(4u64)
+            let sink = ch.sink()
+            let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
+                std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
+            let worker = fork {
+                job_loop(ch, slot.share())
+            }
+            let control = file_converter.Job.new()
+            match take_pending_job(mut app) {
+                .Some(job) => queue_request(sink, move job, control.share())
+                .None => {}
+            }
+            await_outcome(mut app, slot)
+            control.release()
+            sink.close()
+            let _joined = std.tasks.Task.join(move worker)
+            std.sync.Channel.close_drain(move ch, |move req: ConvertRequest| { drop_request(move req) })
+            std.sync.Shared.release_mutex(move slot)
+            sink.release()
+        }
+        let free = std.test.TempDir.join(dir, "out 2.json")?
+        assert std.sys.Fs.read_text(out.clone())? == "precious"
+        assert std.sys.Fs.read_text(free.clone())?.contains("\"a\": 1")
+        assert app.reveal_path == free
+        assert app.status.contains(free.clone())
+    }
+}
+
+test "setup inputs are disabled and ignored while converting" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let app = ready_state()
+        assert begin_conversion(mut app)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut app, .PickFormat { index: 1 }, mut cmds)
+        assert app.selected_output is .Some(.Mkv)
+        update(mut app, .CrfChanged { value: 10.0 }, mut cmds)
+        assert app.crf == 23u64
+        update(mut app, .InputChanged { value: "/tmp/other.mp4" }, mut cmds)
+        assert app.input_path == "/tmp/clip.mp4"
+        update(mut app, .ToggleInputPath, mut cmds)
+        assert !app.show_input_path
+        let w = laid_out(app, 560.0, 500.0)
+        let seg = ui.key("root").child("main").child("body").child("file_body").child("format_section").child("format_segments").child("MKV")
+        // The whole setup sits inside the disabled subtree while converting.
+        let .Some(sem) = w.a11y.node(seg) else { assert false; return }
+        assert (sem.flags & ui.DISABLED) != 0u8
+    }
+}
+
+test "Edit path reveals the field and focuses it" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .ToggleInputPath, mut cmds)
+        assert s.show_input_path
+        let foc: Option<ui.Id> = .None
+        let want = ui.key("root").child("main").child("body").child("file_body").child("input_section").child("input_row").child("input_field")
+        cmds.drain(|move e| {
+            if e is .Focus { key } {
+                foc = .Some(key)
+            }
+        })
+        assert foc == .Some(want)
+        let w = laid_out(s, 560.0, 500.0)
+        assert w.rect_of(ui.key("root").child("main").child("body").child("file_body").child("input_section").child("input_row")).is_some()
+    }
+}
+
+test "Convert again asks before replacing the file just written, and never grants itself agreement" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-again")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        std.sys.write_text(out.clone(), "just written")?
+        let s = csv_state(input.clone(), out.clone())
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: out.clone(), error: "" })
+        assert s.reveal_path == out
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .ConvertAgainClicked, mut cmds)
+        // The file exists and nothing agreed to replace it: confirmation, not a silent rerun.
+        assert !s.converting
+        assert s.replace_agreed_path == ""
+        assert s.show_replace
+        assert s.job.is_none()
+        // With the output gone it simply begins, in keep-existing mode.
+        let absent = std.test.TempDir.join(dir, "absent.json")?
+        let t = csv_state(input.clone(), absent.clone())
+        apply_outcome(mut t, ConvertOutcome { ok: true, output: absent.clone(), error: "" })
+        update(mut t, .ConvertAgainClicked, mut cmds)
+        assert t.converting
+        assert t.job is .Some(j) && j.keep_existing
+        assert t.replace_agreed_path == ""
+    }
+}
+
+test "a lone valid format is plain text, not a button" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = State {}
+        apply_detected(mut s, .Mp3)
+        s.file_view = true
+        s.input_path = "/tmp/song.mp3"
+        s.output_path = "/tmp/song.wav"
+        let w = laid_out(s, 560.0, 500.0)
+        let section = ui.key("root").child("main").child("body").child("file_body").child("format_section")
+        assert w.rect_of(section.child("format_single")).is_some()
+        assert w.rect_of(section.child("format_segments")).is_none()
+        assert w.a11y.speak(section.child("format_single")).contains("WAV")
+    }
+}
+
+test "free names never stack numbers: photo 2 taken gives photo 3" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-free")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let one = std.test.TempDir.join(dir, "photo.jpg")?
+        let two = std.test.TempDir.join(dir, "photo 2.jpg")?
+        std.sys.write_text(one.clone(), "x")?
+        std.sys.write_text(two.clone(), "x")?
+        assert file_converter.free_output_name(one.clone()) == std.test.TempDir.join(dir, "photo 3.jpg")?
+        assert file_converter.free_output_name(two.clone()) == std.test.TempDir.join(dir, "photo 3.jpg")?
+        let absent = std.test.TempDir.join(dir, "other.jpg")?
+        assert file_converter.free_output_name(absent.clone()) == absent
+    }
+}
+
+test "typing a path in the empty window keeps the field until a format is detected" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
+        let sh = ui.Window.headless(.Dark)
+        let app = State {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        let stack = ui.key("root").child("main").child("body").child("empty_body").child("empty_middle").child("choose_group").child("choose_path_row").child("choose_path_box").child("input_field_stack")
+        let .Some(r) = w.rect_of(stack) else { assert false; return }
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        w.input_with(mut app, .Down { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Up { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        for c in "/tmp/pho".chars() {
+            w.input_with(mut app, .Key { key: .Char { ch: c } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        }
+        assert app.input_path == "/tmp/pho"
+        assert app.detected_format.is_none()
+        assert w.rect_of(stack).is_some()
+        for c in "to.png".chars() {
+            w.input_with(mut app, .Key { key: .Char { ch: c } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        }
+        assert app.input_path == "/tmp/photo.png"
+        // Detection alone does not switch views mid-typing: the field (and focus) stays put.
+        assert app.detected_format is .Some(.Png)
+        assert w.rect_of(stack).is_some()
+        assert !app.file_view
+        w.input_with(mut app, .Key { key: .Enter }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        assert app.file_view
+        assert w.rect_of(stack).is_none()
+        assert w.rect_of(ui.key("root").child("main").child("body").child("file_body").child("format_section")).is_some()
+    }
+}
+
+test "Return in the typed path submits detection without leaving the empty window on failure" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
+        let sh = ui.Window.headless(.Dark)
+        let app = State {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        let stack = ui.key("root").child("main").child("body").child("empty_body").child("empty_middle").child("choose_group").child("choose_path_row").child("choose_path_box").child("input_field_stack")
+        let .Some(r) = w.rect_of(stack) else { assert false; return }
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        w.input_with(mut app, .Down { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Up { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Commit { text: "/tmp/noext" }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert app.input_path == "/tmp/noext"
+        w.input_with(mut app, .Key { key: .Enter }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert app.detected_format.is_none()
+        assert app.status.starts_with("Could not detect format")
+        assert w.rect_of(stack).is_some()
+    }
+}
+
+test "the long warning scrolls at default and minimum sizes" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let sizes: [(f32, f32); 2] = [(560.0, 500.0), (480.0, 480.0)]
+        for (wpt, hpt) in sizes {
+            let app = long_result_state()
+            let long_warn: str = "The source had a variable frame rate and the output was re-timed; some audio samples at the very end were dropped because the stream ended early. "
+            for _i in 0..3u64 {
+                long_warn.push("The container timestamps drifted further over the last minute and had to be clamped repeatedly. ")
+            }
+            apply_outcome(mut app, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "", warning: long_warn })
+            let w = laid_out(app, wpt, hpt)
+            let scroll = ui.key("root").child("main").child("footer").child("status_slot").child("status_area").child("status_card").child("status_row").child("status_texts").child("status_body_scroll")
+            assert w.scroll_of(scroll) == 0.0
+            let .Some(r) = w.rect_of(scroll) else { assert false; return }
+            w.input_with(mut app, .Wheel { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5, dy: 60.0 }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+            assert w.scroll_of(scroll) > 0.0
+        }
+    }
+}
+
+test "a double-click on Convert does not cancel; Cancel works after the first poll" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-dbl")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        let app = csv_state(input.clone(), out.clone())
+        let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        let convert = ui.key("root").child("main").child("footer").child("convert_row").child("convert_btn")
+        let .Some(r) = w.rect_of(convert) else { assert false; return }
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        w.input_with(mut app, .Down { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Up { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert app.converting
+        // The second click of the double-click, on the same spot.
+        w.input_with(mut app, .Down { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Up { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert app.converting
+        assert !app.cancel_requested
+        let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut app, .PollResult, mut cmds)
+        assert app.cancel_armed
+        let cancel = ui.key("root").child("main").child("footer").child("status_slot").child("progress_row").child("cancel_btn")
+        assert w.rect_of(cancel).is_some()
+        click(mut w, mut app, mut sh, cancel)
+        assert app.cancel_requested
+    }
+}
+
+test "JobFinished arms Cancel like PollResult without clearing dialog or agreement state" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = ready_state()
+        assert begin_conversion(mut s)
+        s.after_dialog = true
+        s.replace_agreed_path = "/tmp/clip.mkv"
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .JobFinished, mut cmds)
+        assert s.after_dialog
+        assert s.replace_agreed_path == "/tmp/clip.mkv"
+        assert s.cancel_armed
+        assert s.converting
+    }
+}
+
+test "the worker wakes the window through the pair when an outcome lands" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-wake")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        let app = csv_state(input.clone(), out.clone())
+        assert begin_conversion(mut app)
+        let (rfd, wfd): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+        let wake_rd = std.os.into_raw(rfd)
+        let wake_wr = std.os.into_raw(wfd)
+        scope {
+            let ch: std.sync.Channel<ConvertRequest> = std.sync.Channel.new<ConvertRequest>(4u64)
+            let sink = ch.sink()
+            let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
+                std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
+            let worker = fork {
+                job_loop(ch, slot.share(), wake_wr)
+            }
+            let control = file_converter.Job.new()
+            match take_pending_job(mut app) {
+                .Some(job) => queue_request(sink, move job, control.share())
+                .None => {}
+            }
+            await_outcome(mut app, slot)
+            control.release()
+            sink.close()
+            let _joined = std.tasks.Task.join(move worker)
+            std.sync.Channel.close_drain(move ch, |move req: ConvertRequest| { drop_request(move req) })
+            std.sync.Shared.release_mutex(move slot)
+            sink.release()
+        }
+        assert app.status == "Conversion complete: ${out}"
+        // The wake byte is waiting on the read end, exactly once.
+        let handle = std.os.from_raw(wake_rd)
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        let got: u64 = try {
+            std.sys.Fs.read_some(handle, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        assert got == 1u64
+        assert buf.len() == 1u64
+        let again: u64 = try {
+            std.sys.Fs.read_some(handle, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        assert again == 0u64
+        std.os.into_raw(move handle)
+        std.sys.Fs.close_quiet(std.os.from_raw(wake_rd))
+        std.sys.Fs.close_quiet(std.os.from_raw(wake_wr))
+    }
+}
+
+test "a failed wake write still completes through the poll fallback" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-wakebad")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        let app = csv_state(input.clone(), out.clone())
+        assert begin_conversion(mut app)
+        scope {
+            let ch: std.sync.Channel<ConvertRequest> = std.sync.Channel.new<ConvertRequest>(4u64)
+            let sink = ch.sink()
+            let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
+                std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
+            // No such fd: every wake write fails and is swallowed; polling still applies.
+            let worker = fork {
+                job_loop(ch, slot.share(), 999999i32)
+            }
+            let control = file_converter.Job.new()
+            match take_pending_job(mut app) {
+                .Some(job) => queue_request(sink, move job, control.share())
+                .None => {}
+            }
+            await_outcome(mut app, slot)
+            control.release()
+            sink.close()
+            let _joined = std.tasks.Task.join(move worker)
+            std.sync.Channel.close_drain(move ch, |move req: ConvertRequest| { drop_request(move req) })
+            std.sync.Shared.release_mutex(move slot)
+            sink.release()
+        }
+        assert app.status == "Conversion complete: ${out}"
+        assert !app.converting
+    }
+}
+
+test "the crimson accent tokens are pinned" {
+    // Measured: white on the dark fill 5.81:1, fill vs dark window 3.25:1; white on the light
+    // fill 7.68:1; rose marks on dark 6.0:1 (5.6:1 on the card surface).
+    assert accent_color(.Dark) == ui.Color.srgb(173u8, 26u8, 54u8, 1.0)
+    assert accent_color(.Light) == ui.Color.srgb(163u8, 22u8, 58u8, 1.0)
+    assert accent_mark(.Dark) == ui.Color.srgb(231u8, 84u8, 110u8, 1.0)
+    assert accent_mark(.Light) == ui.Color.srgb(163u8, 22u8, 58u8, 1.0)
+}
+
+test "error, warning and success render as titled cards with their own icons" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let area = ui.key("root").child("main").child("footer").child("status_slot").child("status_area")
+        let s = ready_state()
+        apply_outcome(mut s, ConvertOutcome { ok: false, output: "", error: "boom happened" })
+        let w = laid_out(s, 560.0, 500.0)
+        assert w.rect_of(area.child("status_card")).is_some()
+        assert w.rect_of(area.child("status_card").child("status_row").child("status_icon")).is_some()
+        assert w.a11y.speak(area.child("status_card").child("status_row").child("status_texts").child("status_title")).contains("Error")
+        assert w.a11y.speak(area.child("status_card").child("status_row").child("status_texts").child("status_body_scroll").child("status_body")).contains("boom happened")
+        assert w.rect_of(area.child("status_scroll")).is_none()
+        let warn = laid_out(long_result_state(), 560.0, 500.0)
+        assert warn.rect_of(area.child("status_card")).is_some()
+        assert warn.rect_of(area.child("status_card").child("status_row").child("status_icon")).is_some()
+        assert warn.a11y.speak(area.child("status_card").child("status_row").child("status_texts").child("status_title")).contains("Warning")
+        let ok_state = ready_state()
+        apply_outcome(mut ok_state, ConvertOutcome { ok: true, output: "/tmp/clip.mkv", error: "" })
+        let okw = laid_out(ok_state, 560.0, 500.0)
+        assert okw.rect_of(area.child("status_card")).is_some()
+        assert okw.a11y.speak(area.child("status_card").child("status_row").child("status_texts").child("status_title")).contains("Conversion complete")
+        let body_id = area.child("status_card").child("status_row").child("status_texts").child("status_body_scroll").child("status_body")
+        let .Some(body_sem) = okw.a11y.node(body_id) else { assert false; return }
+        assert body_sem.label_len == 8u32
+        assert okw.a11y.speak(body_id).contains("/tmp/clip.mkv")
+    }
+}
+
+test "backspacing the extension in Edit path stays in the file view and keeps a chosen save path" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = ready_state()
+        apply_output_path(mut s, "/tmp/custom.webm")
+        s.file_view = true
+        s.show_input_path = true
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .InputChanged { value: "/tmp/clip.mp" }, mut cmds)
+        assert s.file_view
+        assert s.detected_format.is_none()
+        assert s.output_path == "/tmp/custom.webm"
+        let w = laid_out(s, 560.0, 500.0)
+        assert w.rect_of(ui.key("root").child("main").child("body").child("file_body")).is_some()
+        assert w.rect_of(ui.key("root").child("main").child("body").child("file_body").child("input_section").child("input_row")).is_some()
+    }
+}
+
+test "pasting a recognised path switches straight to the file view" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = State {}
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .InputChanged { value: "/tmp/photo.png" }, mut cmds)
+        assert s.detected_format is .Some(.Png)
+        assert s.file_view
+        let w = laid_out(s, 560.0, 500.0)
+        assert w.rect_of(ui.key("root").child("main").child("body").child("file_body")).is_some()
+    }
+}
+
+test "suggested outputs are renumbered from the original stem when taken, at input and format changes" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-refresh")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "photo.png")?
+        let taken_jpg = std.test.TempDir.join(dir, "photo.jpg")?
+        std.sys.write_text(taken_jpg.clone(), "old")?
+        let s = State {}
+        apply_input_path(mut s, input.clone())
+        // The suggestion is already the free name before any Convert click.
+        assert s.output_path == std.test.TempDir.join(dir, "photo 2.jpg")?
+        let taken_webp = std.test.TempDir.join(dir, "photo.webp")?
+        std.sys.write_text(taken_webp.clone(), "old")?
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .PickFormat { index: 1 }, mut cmds)
+        assert s.selected_output is .Some(.WebP)
+        assert s.output_path == std.test.TempDir.join(dir, "photo 2.webp")?
+    }
+}
+
+test "free names handle years, stacked counters and very long digit runs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-nums")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let report = std.test.TempDir.join(dir, "report 2024.html")?
+        std.sys.write_text(report.clone(), "x")?
+        assert file_converter.free_output_name(report.clone()) == std.test.TempDir.join(dir, "report 2024 2.html")?
+        let stacked = std.test.TempDir.join(dir, "a 2 3.html")?
+        std.sys.write_text(stacked.clone(), "x")?
+        assert file_converter.free_output_name(stacked.clone()) == std.test.TempDir.join(dir, "a 2 4.html")?
+        let long_digits = std.test.TempDir.join(dir, "scan 20261230123456789012.md")?
+        std.sys.write_text(long_digits.clone(), "x")?
+        assert file_converter.free_output_name(long_digits.clone()) == std.test.TempDir.join(dir, "scan 20261230123456789012 2.md")?
+    }
+}
+
+test "the confirmation names the kept-both file on its button" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = ready_state()
+        s.file_view = true
+        s.output_path = "/tmp/clip.mkv"
+        s.show_replace = true
+        s.keep_both_name = "clip 2.mkv"
+        let w = laid_out(s, 560.0, 500.0)
+        let actions = ui.key("root").child("replace_dialog").child("center").child("middle").child("panel")
+        assert w.a11y.speak(actions.child("keep_both_btn")).contains("Keep both as clip 2.mkv")
+        assert w.a11y.speak(actions.child("replace_btn")).contains("Replace existing file")
+    }
+}
+
+test "the body ends above the footer with the path editor open and the confirmation showing" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let sizes: [(f32, f32); 2] = [(560.0, 500.0), (480.0, 480.0)]
+        for (wpt, hpt) in sizes {
+            let edit = ready_state()
+            edit.file_view = true
+            edit.show_input_path = true
+            let both = long_result_state()
+            both.file_view = true
+            both.show_input_path = true
+            let confirm = ready_state()
+            confirm.file_view = true
+            confirm.show_input_path = true
+            confirm.show_replace = true
+            confirm.keep_both_name = "clip 2.mkv"
+            for app in [edit, both, confirm] {
+                let w = laid_out(app, wpt, hpt)
+                assert ui.lint_layout(w, ui.LayoutLintConfig {}).is_empty()
+                let body = ui.key("root").child("main").child("body").child("file_body")
+                let footer = ui.key("root").child("main").child("footer")
+                if w.rect_of(body) is .Some(rb) {
+                    if w.rect_of(footer) is .Some(rf) {
+                        assert ui.Rect.bottom(rb) <= rf.y + 0.5
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "the CRF slider runs better quality to the right, by activation, keys and drag" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let action = ui.key("root").child("main").child("body").child("file_body").child("options_slot").child("options_row").child("crf_row").child("crf_slider_box").child("crf_slider").child("action")
+        let slider = ui.key("root").child("main").child("body").child("file_body").child("options_slot").child("options_row").child("crf_row").child("crf_slider_box").child("crf_slider")
+        // Activation steps toward better quality (stored CRF down), never up.
+        let w = laid_out(ready_state(), 560.0, 484.0)
+        assert w.a11y.speak(action).contains("55")
+        let app = ready_state()
+        let sh = ui.Window.headless(.Dark)
+        click(mut w, mut app, mut sh, action)
+        assert app.crf == 22u64
+        assert w.a11y.speak(action).contains("57")
+        // Keys: Right/Up better, Left/Down worse, Home is the smaller-file end, End the best end.
+        let keyed = ready_state()
+        let w2 = laid_out(keyed, 560.0, 484.0)
+        let sh2 = ui.Window.headless(.Dark)
+        w2.input_with(mut keyed, .Focus { id: action }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w2.input_with(mut keyed, .Key { key: .Right }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        let _ = w2.step_with(keyed, mut sh2, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        assert keyed.crf == 22u64
+        w2.input_with(mut keyed, .Key { key: .Left }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        let _ = w2.step_with(keyed, mut sh2, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        assert keyed.crf == 23u64
+        w2.input_with(mut keyed, .Key { key: .Up }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        let _ = w2.step_with(keyed, mut sh2, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        assert keyed.crf == 22u64
+        w2.input_with(mut keyed, .Key { key: .Down }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        let _ = w2.step_with(keyed, mut sh2, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        assert keyed.crf == 23u64
+        w2.input_with(mut keyed, .Key { key: .Home }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        let _ = w2.step_with(keyed, mut sh2, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        assert keyed.crf == 51u64
+        w2.input_with(mut keyed, .Key { key: .End }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        let _ = w2.step_with(keyed, mut sh2, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        assert keyed.crf == 0u64
+        // Dragging to the right-hand end is best quality (stored CRF near zero).
+        let dragged = ready_state()
+        let w3 = laid_out(dragged, 560.0, 484.0)
+        let .Some(r) = w3.rect_of(slider) else { assert false; return }
+        let x = r.x + r.w * 0.85
+        let y = r.y + r.h * 0.5
+        w3.input_with(mut dragged, .Down { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w3.input_with(mut dragged, .Move { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w3.input_with(mut dragged, .Up { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert dragged.crf < 10u64
+    }
+}
+
+test "an unfocused long output shows its shortened end; focusing reveals the real path for editing" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let app = long_result_state()
+        let before = app.output_path.clone()
+        let w = laid_out(app, 560.0, 484.0)
+        let stack = ui.key("root").child("main").child("body").child("file_body").child("save_section").child("output_field_stack")
+        let field = stack.child("output_field")
+        // Unfocused: the full path is the field's accessibility value (the display is shortened).
+        assert w.a11y.speak(field).contains(before.clone())
+        let .Some(r) = w.rect_of(stack) else { assert false; return }
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        w.input_with(mut app, .Down { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Up { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert app.output_focused
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        w.input_with(mut app, .Key { key: .Char { ch: 122u32 } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        // The edit lands in the real path (one char longer), never in the shortened display.
+        assert app.output_path.len() == before.len() + 1u64
+        assert app.output_path.contains("z")
+        assert !app.output_path.starts_with("…")
+        // Keyboard-first entry against the shortened display: an append at the end maps
+        // onto the real path, a select-all paste replaces it whole, and a mid-string edit
+        // (ambiguous against the shortened form) is dropped rather than corrupting it.
+        let kb = long_result_state()
+        let kb_before = kb.output_path.clone()
+        let kb_cmds = ui.Cmds.new<Msg>()
+        let shown_kb = shorten_path(kb_before.clone(), 34u64)
+        update(mut kb, .OutputChanged { value: "${shown_kb}z" }, mut kb_cmds)
+        assert kb.output_focused
+        assert kb.output_path == "${kb_before}z"
+        let kb2 = long_result_state()
+        update(mut kb2, .OutputChanged { value: "relative/new.pdf" }, mut kb_cmds)
+        assert kb2.output_path == "relative/new.pdf"
+        let kb3 = long_result_state()
+        let kb3_before = kb3.output_path.clone()
+        update(mut kb3, .OutputChanged { value: "${shown_kb[0..10u64]}z${shown_kb[10u64..shown_kb.len()]}" }, mut kb_cmds)
+        assert kb3.output_focused
+        assert kb3.output_path == kb3_before
+
+    }
+}
+
+test "a taken suggestion is renumbered when a conversion finishes and shown before the next click" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-refresh2")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        std.sys.write_text(out.clone(), "just written")?
+        let stem_out = std.test.TempDir.join(dir, "data.json")?
+        std.sys.write_text(stem_out.clone(), "just written")?
+        let s = csv_state(input.clone(), stem_out.clone())
+        s.output_suggested = true
+        apply_outcome(mut s, ConvertOutcome { ok: true, output: stem_out.clone(), error: "" })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .PollResult, mut cmds)
+        // The finished conversion took the suggested name: the field already shows the free one.
+        assert s.output_path == std.test.TempDir.join(dir, "data 2.json")?
+        assert s.output_suggested
+        // If that name is taken by click time, the click only renames and waits.
+        let out2 = std.test.TempDir.join(dir, "data 2.json")?
+        std.sys.write_text(out2.clone(), "appeared")?
+        assert !request_convert(mut s)
+        assert !s.converting
+        assert s.output_path == std.test.TempDir.join(dir, "data 3.json")?
+        assert request_convert(mut s)
+        assert s.converting
+        assert s.job is .Some(j) && j.keep_existing
+    }
+}
+
+test "the first Convert from a typed path only opens the file view" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = State {}
+        apply_typed_input(mut s, "/tmp/photo.png")
+        assert s.detected_format.is_some()
+        assert !s.file_view
+        assert !request_convert(mut s)
+        assert s.file_view
+        assert !s.converting
+        assert s.job.is_none()
+        assert request_convert(mut s)
+        assert s.converting
+    }
+}
+
+test "a WAV input says plainly there is nothing to convert to" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let s = State {}
+        apply_detected(mut s, .Wav)
+        s.file_view = true
+        s.input_path = "/tmp/song.wav"
+        s.output_path = "/tmp/song.wav"
+        assert !request_convert(mut s)
+        assert !s.converting
+        assert s.status.starts_with("Error:")
+        assert s.status.contains("WAV")
+        let w = laid_out(s, 560.0, 500.0)
+        let title = ui.key("root").child("main").child("footer").child("status_slot").child("status_area").child("status_card").child("status_row").child("status_texts").child("status_title")
+        assert w.a11y.speak(title).contains("Error")
+    }
+}
+
+test "backdrop clicks are guarded for 500 ms but Escape works at once" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-backdrop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        std.sys.write_text(out.clone(), "old")?
+        let app = csv_state(input.clone(), out.clone())
+        assert !request_convert(mut app)
+        assert app.show_replace
+        let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        // Backdrop click inside the guard window: stays open.
+        w.input_with(mut app, .Down { x: 15.0, y: 15.0 }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Up { x: 15.0, y: 15.0 }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert app.show_replace
+        // Escape closes at once, guard or not.
+        w.input_with(mut app, .Key { key: .Escape }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert !app.show_replace
+        // Reopen, age the guard out, then a backdrop click closes.
+        assert !request_convert(mut app)
+        assert app.show_replace
+        app.replace_opened_ms = 0u64
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        w.input_with(mut app, .Down { x: 15.0, y: 15.0 }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Up { x: 15.0, y: 15.0 }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert !app.show_replace
+    }
+}
+
+test "status cards handle accented, CJK and emoji warning text and file names" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let area = ui.key("root").child("main").child("footer").child("status_slot").child("status_area")
+        let body_id = area.child("status_card").child("status_row").child("status_texts").child("status_body_scroll").child("status_body")
+        let warn_state = ready_state()
+        let fancy_path = "/tmp/café-映画-🎬.mkv"
+        let warn_text = "L'audio a été tronqué à la fin — 映画の音声が途切れました 🎬"
+        apply_outcome(mut warn_state, ConvertOutcome { ok: true, output: fancy_path.clone(), error: "", warning: warn_text.clone() })
+        let w = laid_out(warn_state, 560.0, 484.0)
+        // The shown body is exactly the warning text (byte length proves whole scalars).
+        let .Some(warn_sem) = w.a11y.node(body_id) else { assert false; return }
+        assert warn_sem.label_len == warn_text.len().to_u32()
+        assert w.a11y.speak(body_id).contains("tronqu")
+        let ok_state = ready_state()
+        apply_outcome(mut ok_state, ConvertOutcome { ok: true, output: fancy_path.clone(), error: "" })
+        let okw = laid_out(ok_state, 560.0, 484.0)
+        let .Some(body_sem) = okw.a11y.node(body_id) else { assert false; return }
+        assert body_sem.label_len == base_name(fancy_path.clone()).len().to_u32()
+        let err_state = ready_state()
+        apply_outcome(mut err_state, ConvertOutcome { ok: false, output: "", error: "échec 💥: le fichier est parti" })
+        let ew = laid_out(err_state, 560.0, 484.0)
+        let .Some(err_sem) = ew.a11y.node(body_id) else { assert false; return }
+        assert err_sem.label_len == "échec 💥: le fichier est parti".len().to_u32()
     }
 }

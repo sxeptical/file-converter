@@ -13,12 +13,27 @@ pub enum Msg {
     OutputChanged { value: str }
     BrowseInput
     BrowseOutput
-    ToggleFormatMenu
     PickFormat { index: u64 }
     QualityChanged { value: f32 }
     CrfChanged { value: f32 }
     ConvertClicked
+    /// A press on Convert while `after_dialog` is set.
+    ConvertPressed
+    ReplaceClicked
+    KeepBothClicked
+    ReplaceCancelClicked
+    ReplaceBackdropClicked
+    ToggleInputPath
+    SetOutputFocused { focused: bool }
+    SubmitTypedPath
+    ConvertAgainClicked
+    CancelClicked
+    RevealClicked
+    ConvertAnother
     PollResult
+    /// The worker wrote a byte to the completion wake pair: an outcome is in the result slot.
+    /// Handled exactly like `PollResult` (poll progress stays at 100 ms as the fallback).
+    JobFinished
     OpenAbout
     CloseAbout
 }
@@ -31,6 +46,16 @@ pub struct ConvertJob {
     pub to: file_converter.Format
     pub quality: Option<u8> = .None
     pub crf: Option<u32> = .None
+    /// True unless the user agreed to replace this exact output path: the result then never
+    /// replaces an existing file (see `file_converter.ConvertOptions.keep_existing`).
+    pub keep_existing: bool = false
+}
+
+/// A conversion sent to the worker, with the worker's share of its `Job`. The worker releases
+/// that share when the conversion ends; the UI keeps its own share to cancel and read progress.
+pub struct ConvertRequest {
+    pub job: ConvertJob
+    pub control: file_converter.Job
 }
 
 /// The outcome a conversion worker leaves in the result slot.
@@ -45,16 +70,55 @@ pub struct ConvertOutcome {
 /// Window state, mirroring the original app's fields.
 pub struct State {
     pub input_path: str = ""
-    pub detected_format: Option<file_converter.Format> = .None
+    /// Size in bytes of the chosen input file, when it could be read.
+    pub input_size: Option<u64> = .None
     pub output_path: str = ""
+    /// True while `output_path` is the suggestion derived from the input path, so choosing a
+    /// new input may replace it; choosing a save location turns it off.
+    pub output_suggested: bool = false
+    /// The exact output path the user agreed to replace (in the Save dialog, when the file
+    /// existed as it returned, or via the Replace confirmation), consumed by one conversion.
+    /// Any input, format or output-path change clears it.
+    pub replace_agreed_path: str = ""
+    /// Whether the Replace/Keep both confirmation is showing.
+    pub show_replace: bool = false
+    /// Clock reading (ns) when the confirmation opened; its buttons are ignored for 500 ms so
+    /// the second click of a double-click on Convert cannot confirm a replace.
+    pub replace_opened_ms: u64 = 0u64
+    /// The free name the confirmation's Keep both button offers, set when it opens.
+    pub keep_both_name: str = ""
+    /// Whether the window shows the file view (vs. the choose view). Switching to the file
+    /// view happens only on a recognised file chosen by Browse, paste or Return —
+    /// never mid-typing, which would drop the typed-path field and its focus.
+    pub file_view: bool = false
+    /// Whether the secondary typed-path editor is revealed in the file state.
+    pub show_input_path: bool = false
+    /// Whether the output field currently holds keyboard focus; while it does not, the field
+    /// shows a middle-shortened path instead of its start (see the save section).
+    pub output_focused: bool = false
+    pub detected_format: Option<file_converter.Format> = .None
     pub selected_output: Option<file_converter.Format> = .None
     pub valid_outputs: Vec<file_converter.Format> = []
     pub quality: u64 = 90u64
     pub crf: u64 = 23u64
     pub status: str = ""
+    /// The finished conversion's warning text and where it saved, kept as fields so the
+    /// status card never has to parse them back out of the status string.
+    pub outcome_warning: str = ""
+    pub outcome_output: str = ""
     pub converting: bool = false
+    /// Set by Cancel; the loop after the frame asks the running conversion to stop.
+    pub cancel_requested: bool = false
+    /// Set by the first poll of a conversion; Cancel is ignored until then, so a second
+    /// click of a double-click on Convert cannot cancel what the first click just started.
+    pub cancel_armed: bool = false
+    /// Measured progress in thousandths, copied from the running conversion; `.None` shows the spinner.
+    pub progress: Option<u32> = .None
+    /// The file the last conversion wrote, while "Show in Finder" applies to it.
+    pub reveal_path: str = ""
+    /// Set when a file dialog closes and until the next message; see `convert_press`.
+    pub after_dialog: bool = false
     pub show_about: bool = false
-    pub format_open: bool = false
     pub job: Option<ConvertJob> = .None
 }
 
@@ -65,6 +129,70 @@ pub fn can_convert(s: State) -> bool {
         && s.detected_format.is_some()
         && s.selected_output.is_some()
         && !s.converting
+}
+
+/// Drops any agreement to replace the output, and the confirmation showing it. Called whenever
+/// the input, output path or format changes, so an agreement only ever covers the exact path
+/// and choices it was given for.
+fn clear_agreement(mut s: State) {
+    s.replace_agreed_path = ""
+    s.show_replace = false
+    s.replace_opened_ms = 0u64
+    s.keep_both_name = ""
+}
+
+/// Whether `path` is a folder the user picked as an output, which no confirmation may replace.
+fn output_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Milliseconds on the system clock, for the confirmation's double-click guard.
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}
+
+/// `path` without its extension (a leading dot of the leaf is part of the stem).
+fn stem_of(path: str) -> str {
+    let slash: u64 = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            slash = i + 1u64
+        }
+    }
+    let dot: u64 = path.len()
+    for i in slash + 1u64..path.len() {
+        if path.byte(i) == '.' {
+            dot = i
+        }
+    }
+    "${path[0..dot]}"
+}
+
+/// Re-picks a taken suggested output from the original input stem the moment the input or
+/// format changes, so the field always shows a free name before converting.
+fn refresh_suggested_output(mut s: State) needs { std.sys.Fs } {
+    if !s.output_suggested || s.input_path.is_empty() {
+        return
+    }
+    let .Some(fmt) = s.selected_output else {
+        return
+    }
+    let candidate = "${stem_of(s.input_path)}.${fmt.extension()}"
+    s.output_path = file_converter.free_output_name(candidate)
+}
+
+/// Bytes the two strings share from the start, compared byte by byte (never sliced).
+fn common_prefix_bytes(a: str, b: str) -> u64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n && a.byte(i) == b.byte(i) {
+        i += 1u64
+    }
+    i
 }
 
 fn detected_text(fmt: file_converter.Format) -> str {
@@ -96,32 +224,61 @@ pub fn apply_detect_failed(mut s: State, message: str) {
     s.detected_format = .None
     s.valid_outputs.clear()
     s.selected_output = .None
+    s.output_path = ""
+    s.output_suggested = false
     s.status = "Could not detect format: ${message}"
+}
+
+/// The size in bytes of the regular file at `path`, or none when it cannot be read as one.
+pub fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind == std.sys.FileKind.File { .Some(st.len) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
 }
 
 /// Detects the input format from `input_path` (extension, then file header).
 pub fn detect_input(mut s: State) needs { std.sys.Fs } {
+    s.input_size = file_size(s.input_path)
     try {
         let fmt = file_converter.detect_format(s.input_path)?
         apply_detected(mut s, fmt)
     } catch {
         file_converter.ConvertError { message } => apply_detect_failed(mut s, message)
     }
+    refresh_suggested_output(mut s)
 }
 
 /// Sets the input path and detects its format.
 pub fn apply_input_path(mut s: State, move path: str) needs { std.sys.Fs } {
+    clear_agreement(mut s)
+    s.reveal_path = ""
+    if s.output_path.is_empty() || s.output_suggested {
+        s.output_path = path.clone()
+        s.output_suggested = true
+    }
     s.input_path = path
     detect_input(mut s)
+    if s.detected_format.is_some() {
+        s.file_view = true
+    }
 }
 
 /// Sets the input path from typing. A typed path whose extension names a known
 /// format detects immediately, string-only, with no file access. Clearing the
 /// path or typing an unrecognized extension clears stale detection state.
 pub fn apply_typed_input(mut s: State, move path: str) {
+    clear_agreement(mut s)
+    s.reveal_path = ""
     s.input_path = path.clone()
     if file_converter.path_extension(path) is .Some(ext) {
         if file_converter.format_from_extension(ext) is .Some(fmt) {
+            if s.output_path.is_empty() || s.output_suggested {
+                s.output_path = path.clone()
+                s.output_suggested = true
+            }
             apply_detected(mut s, fmt)
             return
         }
@@ -129,8 +286,10 @@ pub fn apply_typed_input(mut s: State, move path: str) {
     s.detected_format = .None
     s.valid_outputs.clear()
     s.selected_output = .None
-    s.format_open = false
+    s.input_size = .None
     s.status = ""
+    s.outcome_warning = ""
+    s.outcome_output = ""
 }
 
 /// Replaces the output path's extension with the selected format's, as the
@@ -160,6 +319,8 @@ pub fn update_output_extension(mut s: State) {
 
 /// Selects an output format and updates the output extension.
 pub fn select_output(mut s: State, fmt: file_converter.Format) {
+    clear_agreement(mut s)
+    s.reveal_path = ""
     s.selected_output = .Some(fmt)
     update_output_extension(mut s)
 }
@@ -167,6 +328,9 @@ pub fn select_output(mut s: State, fmt: file_converter.Format) {
 /// Sets the output path from the save dialog, adopting the format its
 /// extension names when that format is a valid output (the original's rule).
 pub fn apply_output_path(mut s: State, move path: str) {
+    clear_agreement(mut s)
+    s.reveal_path = ""
+    s.output_suggested = false
     s.output_path = path.clone()
     if file_converter.path_extension(path) is .Some(ext) {
         if file_converter.format_from_extension(ext) is .Some(fmt) {
@@ -195,31 +359,100 @@ pub fn make_job(s: State) -> Option<ConvertJob> {
         to
         quality: if from.category() is .Image { .Some(s.quality.to_u8()) } else { .None }
         crf: if from.category() is .Video { .Some(s.crf.to_u32()) } else { .None }
+        keep_existing: !(s.replace_agreed_path == s.output_path && !s.output_path.is_empty())
     })
 }
 
+/// Acts on a Convert click (or its press-to-start form): begins the conversion, shows the
+/// Replace confirmation when the output already exists without agreement, renames a taken
+/// suggested output to the next free name, or refuses a folder output. Answers whether a
+/// conversion began. The output is rechecked at commit time by the worker, so a file that
+/// appears mid-conversion is still never replaced.
+pub fn request_convert(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !can_convert(s) {
+        return false
+    }
+    // First Convert from the choose window only opens the file view.
+    if !s.file_view {
+        if s.detected_format.is_some() {
+            s.file_view = true
+        }
+        return false
+    }
+    // Same-format pairs (WAV to WAV) can never convert: say so plainly instead of failing
+    // later with the conversion's own wording.
+    if s.detected_format == s.selected_output {
+        let label = match s.detected_format {
+            .Some(fmt) => fmt.label()
+            .None => ""
+        }
+        s.status = "Error: ${label} files cannot be converted to ${label} (the same format). For WAV output, choose an MP3, FLAC, OGG or AIFF file."
+        return false
+    }
+    if s.replace_agreed_path == s.output_path && !s.output_path.is_empty() {
+        return begin_conversion(mut s)
+    }
+    if file_converter.output_present(s.output_path) {
+        if output_is_dir(s.output_path) {
+            s.status = "Error: the output path is a folder: ${s.output_path}"
+            return false
+        }
+        if s.output_suggested {
+            // Show the new free name first, with a short note so the click does not look
+            // like nothing happened; the next click converts.
+            let taken = base_name(s.output_path)
+            s.output_path = file_converter.free_output_name(s.output_path)
+            s.status = "${taken} is taken — showing ${base_name(s.output_path)} instead"
+            return false
+        }
+        s.show_replace = true
+        s.replace_opened_ms = now_ms()
+        s.keep_both_name = base_name(file_converter.free_output_name(s.output_path))
+        return false
+    }
+    begin_conversion(mut s)
+}
+
 /// Starts a conversion in state only: marks converting and queues the job.
-/// The caller runs `start_pending_job` to launch it off the UI thread.
+/// The caller runs `start_pending` to launch it off the UI thread.
 pub fn begin_conversion(mut s: State) -> bool {
     let .Some(job) = make_job(s) else {
         return false
     }
     s.job = .Some(move job)
-    s.format_open = false
+    // The agreement (if any) was for this one conversion only.
+    clear_agreement(mut s)
     s.converting = true
+    s.cancel_requested = false
+    s.cancel_armed = false
+    s.progress = .None
+    s.reveal_path = ""
     s.status = "Converting..."
     true
 }
 
-/// Applies a finished conversion outcome to the status line.
+/// Applies a finished conversion outcome to the status line. A cancelled conversion says so in
+/// a neutral colour; one that finished first reports its success.
 pub fn apply_outcome(mut s: State, outcome: ConvertOutcome) {
     s.converting = false
-    if outcome.ok && !outcome.warning.is_empty() {
-        s.status = "Warning: ${outcome.warning} Saved: ${outcome.output}"
-    } else if outcome.ok {
-        s.status = "Conversion complete: ${outcome.output}"
+    s.cancel_requested = false
+    s.progress = .None
+    s.outcome_warning = outcome.warning.clone()
+    s.outcome_output = if outcome.ok { outcome.output.clone() } else { "" }
+    if outcome.ok {
+        s.reveal_path = outcome.output.clone()
+        if !outcome.warning.is_empty() {
+            s.status = "Warning: ${outcome.warning} Saved: ${outcome.output}"
+        } else {
+            s.status = "Conversion complete: ${outcome.output}"
+        }
     } else {
-        s.status = "Error: ${outcome.error}"
+        s.reveal_path = ""
+        if outcome.error == file_converter.CANCELLED {
+            s.status = "Cancelled"
+        } else {
+            s.status = "Error: ${outcome.error}"
+        }
     }
 }
 
@@ -249,57 +482,179 @@ pub fn take_pending_job(mut s: State) -> Option<ConvertJob> {
     std.mem.take(mut s.job)
 }
 
-fn run_job_worker(job: ConvertJob, slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    let outcome: ConvertOutcome = try {
-        let warnings = file_converter.convert(job.input, job.output, job.from, job.to, file_converter.ConvertOptions { quality: job.quality, crf: job.crf })?
-        ConvertOutcome { ok: true, output: job.output.clone(), error: "", warning: std.text.join(warnings, " ") }
+/// Sends the queued conversion, if one is queued, to the worker. Every conversion gets a fresh
+/// `Job`: `active` keeps the UI's handle to the one in flight, and the handle it replaces is released.
+/// Only one conversion is ever in flight, because `can_convert` refuses while converting.
+pub fn start_pending(mut s: State, sink: std.sync.Sink<ConvertRequest>, mut active: file_converter.Job, slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) {
+    if s.job is .Some(_) {
+        clear_slot(slot)
+        let .Some(job) = take_pending_job(mut s) else {
+            return
+        }
+        let previous = std.mem.replace(mut active, file_converter.Job.new())
+        previous.release()
+        // The frame shown next belongs to this job, which has measured nothing yet: without this,
+        // it would show the previous job's progress until the next poll.
+        s.progress = .None
+        queue_request(sink, move job, active.share())
+    }
+}
+
+/// Hands one conversion to the worker, with the worker's share of its `control`. A request the
+/// channel refuses is released here, so no `Job` handle leaks.
+pub fn queue_request(sink: std.sync.Sink<ConvertRequest>, move job: ConvertJob, move control: file_converter.Job) {
+    match sink.send(move ConvertRequest { job, control }) {
+        .Ok(_) => {}
+        .Err(e) => drop_send_error(move e)
+    }
+}
+
+/// Releases the `Job` share of a request the worker will never run.
+pub fn drop_request(move req: ConvertRequest) {
+    let ConvertRequest { job: _, control } = req
+    control.release()
+}
+
+fn drop_send_error(move e: std.sync.SendError<ConvertRequest>) {
+    match move e {
+        .Full { item } => drop_request(move item)
+        .Closed { item } => drop_request(move item)
+    }
+}
+
+/// Converts one queued job. The window has no signal watcher, so it cannot stop a write that
+/// blocks: an output that is not a regular file is refused before anything opens it.
+fn convert_queued(job: ConvertJob, control: file_converter.Job) -> ConvertOutcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    if file_converter.unsupported_output_message(job.output) is .Some(message) {
+        return ConvertOutcome { ok: false, output: "", error: message }
+    }
+    try {
+        let (warnings, placed) = file_converter.convert_with_result(job.input, job.output, job.from, job.to, file_converter.ConvertOptions { quality: job.quality, crf: job.crf, keep_existing: job.keep_existing }, control)?
+        ConvertOutcome { ok: true, output: placed, error: "", warning: std.text.join(warnings, " ") }
     } catch {
         file_converter.ConvertError { message } => ConvertOutcome { ok: false, output: "", error: message }
     }
+}
+
+fn run_job_worker(move req: ConvertRequest, slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let ConvertRequest { job, control } = req
+    let outcome = convert_queued(job, control)
+    control.release()
     std.sync.Shared.with_mutex(slot, |mut st: Option<ConvertOutcome>| {
         st = .Some(outcome)
     })
 }
 
-/// Runs one job and leaves the outcome in the slot.
-pub fn spawn_job(job: ConvertJob, slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    run_job_worker(job, slot)
+/// Writes one byte to the completion wake pair so the window wakes as soon as the outcome is in
+/// the slot. The write end is nonblocking; a full buffer or a failed write is swallowed here
+/// because the 100 ms poll still applies the result.
+fn notify_job_finished(fd: i32) needs { std.sys.Fs } {
+    if fd < 0i32 { return }
+    let handle = std.os.from_raw(fd)
+    let written = try {
+        std.sys.Fs.write_all(handle, [1u8])?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = written
+    let _ = std.os.into_raw(move handle)
 }
 
-/// Worker loop: takes jobs from the channel until it closes, running each
-/// and leaving its outcome in the slot. Runs as the single `fork` body for
-/// the life of the window.
-pub fn job_loop(ch: std.sync.Channel<ConvertJob>, move slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+/// Drains the completion wake pair without blocking (its read end is nonblocking), so the
+/// Runner's one-shot fd watch can rearm for the next conversion.
+fn drain_job_finished(fd: i32) needs { std.sys.Fs } {
+    if fd < 0i32 { return }
+    let handle = std.os.from_raw(fd)
+    let sink = std.bytes.Bytes.with_capacity(16u64)
+    let drained = try {
+        let _got = std.sys.Fs.read_some(handle, mut sink)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = drained
+    let _ = std.os.into_raw(move handle)
+}
+
+/// Worker loop: takes requests from the channel until it closes, running each and leaving its
+/// outcome in the slot, then waking the window. `wake_fd` is the wake pair's write end (`-1`
+/// for none, as existing callers pass nothing). Runs as the single `fork` body for the window.
+pub fn job_loop(ch: std.sync.Channel<ConvertRequest>, move slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>>, wake_fd: i32 = -1i32) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     loop {
-        let job: ConvertJob = try {
+        let req: ConvertRequest = try {
             ch.recv()?
         } catch {
             std.sync.ChannelClosed { .. } => break
         }
-        run_job_worker(job, slot)
+        run_job_worker(move req, slot)
+        notify_job_finished(wake_fd)
     }
     std.sync.Shared.release_mutex(move slot)
 }
 
-/// Status line colour: blue while converting, red for errors, green otherwise.
-pub fn status_color(s: State) -> ui.Color {
-    if s.converting {
-        ui.Color.srgb(100u8, 160u8, 255u8, 1.0)
-    } else if s.status.starts_with("Warning") {
-        ui.Color.srgb(230u8, 170u8, 40u8, 1.0)
-    } else if s.status.starts_with("Error") || s.status.starts_with("Could not detect") {
-        ui.Color.srgb(220u8, 80u8, 80u8, 1.0)
-    } else {
-        ui.Color.srgb(60u8, 180u8, 80u8, 1.0)
+/// The seven-colour palette for `theme`; Blood's `ui` has no system-appearance theme, so the
+/// window declares Dark or Light explicitly and every part of the draw follows it.
+priv fn palette(theme: ui.tokens.Theme) -> ui.Theme {
+    match theme {
+        .Dark => ui.Theme.dark()
+        .Light => ui.Theme.light()
     }
 }
 
-fn format_labels(s: State) -> Vec<str> {
-    let labels: Vec<str> = []
-    for fmt in s.valid_outputs {
-        labels.push(fmt.label())
+/// The crimson accent fill: deep wine in both themes (a touch brighter in dark so a filled
+/// button stays clearly enabled on near-black: white text 7.1:1 dark / 7.7:1 light; fill vs
+/// background 2.7:1 dark — under the 3:1 line by luminance, carried by its saturated hue
+/// against the neutral grey and the white label — and 7.7:1 light). Hover and pressed darken
+/// it, so the white label only gains contrast.
+pub fn accent_color(theme: ui.tokens.Theme) -> ui.Color {
+    if theme is .Dark { ui.Color.srgb(173u8, 26u8, 54u8, 1.0) } else { ui.Color.srgb(163u8, 22u8, 58u8, 1.0) }
+}
+
+/// The accent for small marks (icons, spinner, progress, slider fill): a lighter rose-crimson
+/// on the dark background (5.3:1 against it, 3.0:1 against the slider track), the fill colour
+/// itself in light (7.0:1 on surface).
+pub fn accent_mark(theme: ui.tokens.Theme) -> ui.Color {
+    if theme is .Dark { ui.Color.srgb(231u8, 84u8, 110u8, 1.0) } else { accent_color(theme) }
+}
+
+/// The orange reserved for errors — deliberately not the crimson accent, so an error never
+/// reads as the brand or as the destructive action. Paired with an icon and wording in the UI.
+priv fn error_color(theme: ui.tokens.Theme) -> ui.Color {
+    if theme is .Dark { ui.Color.srgb(243u8, 156u8, 76u8, 1.0) } else { ui.Color.srgb(166u8, 83u8, 11u8, 1.0) }
+}
+
+/// The outlined-danger colour for the Replace action: orange-red text and border on the panel,
+/// distinct from the filled crimson of the safe action it sits beside.
+priv fn danger_color(theme: ui.tokens.Theme) -> ui.Color {
+    if theme is .Dark { ui.Color.srgb(255u8, 122u8, 107u8, 1.0) } else { ui.Color.srgb(179u8, 38u8, 30u8, 1.0) }
+}
+
+/// Status line colour: crimson while converting, orange for errors, amber for warnings, neutral
+/// for a cancelled conversion, green otherwise. Light values are darkened to hold contrast.
+/// The amber reserved for warnings.
+priv fn warn_color(theme: ui.tokens.Theme) -> ui.Color {
+    if theme is .Dark { ui.Color.srgb(230u8, 170u8, 40u8, 1.0) } else { ui.Color.srgb(146u8, 90u8, 0u8, 1.0) }
+}
+
+/// The green reserved for success.
+priv fn ok_color(theme: ui.tokens.Theme) -> ui.Color {
+    if theme is .Dark { ui.Color.srgb(60u8, 180u8, 80u8, 1.0) } else { ui.Color.srgb(24u8, 120u8, 52u8, 1.0) }
+}
+
+pub fn status_color_themed(s: State, theme: ui.tokens.Theme) -> ui.Color {
+    let dark = theme is .Dark
+    if s.converting {
+        accent_mark(theme)
+    } else if s.status.starts_with("Warning") {
+        warn_color(theme)
+    } else if s.status.starts_with("Error") || s.status.starts_with("Could not detect") {
+        error_color(theme)
+    } else if s.status == "Cancelled" {
+        if dark { ui.Color.srgb(150u8, 150u8, 150u8, 1.0) } else { ui.Color.srgb(82u8, 82u8, 91u8, 1.0) }
+    } else {
+        ok_color(theme)
     }
-    labels
 }
 
 fn selected_index(s: State) -> Option<u64> {
@@ -314,93 +669,869 @@ fn selected_index(s: State) -> Option<u64> {
     .None
 }
 
-/// Draws the whole window content.
-pub fn draw_state(s: State, mut v: ui.View<Msg>) {
-    let heading_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
-    let label_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
-    v.stack("root", ui.Box.fill(), |mut v| {
-    v.col("main", ui.Box { h: .Fill, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets.all(16.0) }) }) { mut v =>
-        v.row("header", ui.Box { align: .Center }) { mut v =>
-            v.text("title", "File Converter", heading_st)
-            v.space()
-            ui.kit.button(mut v, "about_btn", "About", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .OpenAbout)
+/// The last path element of `path`, for display in the file card.
+pub fn base_name(path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            start = i + 1u64
         }
-        ui.kit.divider_h(mut v, "head_sep", .Dark)
-        v.col("body", ui.Box { gap: 8.0 }) { mut v =>
-            v.row("input_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text("input_label", "Input:", label_st)
-                v.field("input_field", "Select a file...", s.input_path, ui.FieldSpec { w: .Fixed(420.0) }, |move val| Msg.InputChanged { value: move val })
-                v.button("browse_input", "Browse...", .BrowseInput)
+    }
+    "${path[start..path.len()]}"
+}
+
+/// A byte count as compact text, such as `812 B`, `1.2 MB` or `3 GB`.
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        return "${bytes} B"
+    }
+    let (unit, name): (u64, str) = if bytes < 1024u64 * 1024u64 {
+        (1024u64, "KB")
+    } else if bytes < 1024u64 * 1024u64 * 1024u64 {
+        (1024u64 * 1024u64, "MB")
+    } else {
+        (1024u64 * 1024u64 * 1024u64, "GB")
+    }
+    let tenths: u64 = (bytes * 10u64 + unit / 2u64) / unit
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    if frac == 0u64 { "${whole} ${name}" } else { "${whole}.${frac} ${name}" }
+}
+
+/// `PNG · Image · 2.4 MB` for the file card, omitting whichever part is unknown.
+fn file_meta(s: State) -> str {
+    let kind: str = match s.detected_format {
+        .Some(fmt) => "${fmt.label()} · ${fmt.category().label()}"
+        .None => "Unknown type"
+    }
+    match s.input_size {
+        .Some(n) => "${kind} · ${format_size(n)}"
+        .None => kind
+    }
+}
+
+/// The SF Symbol naming the chosen file's category, for the card's icon tile.
+fn category_symbol(s: State) -> str {
+    match s.detected_format {
+        .Some(fmt) => match fmt.category() {
+            .Image => "photo"
+            .Audio => "waveform"
+            .Video => "film"
+            .Document => "doc.text"
+        }
+        .None => "doc"
+    }
+}
+
+
+/// Themed chrome for the editable path fields.
+priv fn field_style(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme, t: ui.Theme) -> ui.StyleId {
+    let id = v.scope_id().child(key)
+    v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        color: .Some(t.text)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, accent_color(theme), 0.20))
+        focus_for: id
+    })
+}
+
+priv fn field_spec(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme, t: ui.Theme, w: ui.Sizing) -> ui.FieldSpec {
+    ui.FieldSpec { w, h: .Fixed { pt: 28.0 }, style: field_style(mut v, key, theme, t) }
+}
+
+/// A hugging secondary button at the primary height, for the success row's extra actions.
+priv fn secondary_button(mut v: ui.View<Msg>, key: str, label: str, t: ui.Theme, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Center)
+        bg: .Some(t.surface)
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.07))
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.14))
+        color: .Some(t.text)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.45))
+        radius: 9.0
+        pad: ui.Insets.xy(14.0, 8.0)
+        focus_for: id
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Fixed { pt: 40.0 } }, |mut v| {
+        v.button_box("action", label, .Fill, .Fill, st, move msg)
+    })
+}
+
+/// A quiet text button for secondary actions (Edit path): no chrome, muted ink, still a real
+/// focusable button for keyboard users.
+priv fn quiet_button(mut v: ui.View<Msg>, key: str, label: str, t: ui.Theme, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.border.with_alpha(0.30))
+        pressed_bg: .Some(t.border.with_alpha(0.50))
+        color: .Some(t.muted)
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        focus_for: id
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 22.0 }, st, move msg)
+}
+
+/// A flush-right ghost button for the header's About, with no right padding against the margin.
+priv fn flush_ghost_button(mut v: ui.View<Msg>, key: str, label: str, t: ui.Theme, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Right)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.border.with_alpha(0.30))
+        pressed_bg: .Some(t.border.with_alpha(0.50))
+        color: .Some(t.text)
+        radius: 6.0
+        pad: ui.Insets { left: 8.0, top: 4.0, right: 0.0, bottom: 4.0 }
+        focus_for: id
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
+}
+
+/// Muted placeholder text drawn over an empty field, so it never reads as an entered value.
+priv fn placeholder_overlay(mut v: ui.View<Msg>, key: str, text: str, t: ui.Theme) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(t.muted)
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 0.0, bottom: 0.0 }
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: st }, |mut v| {
+        v.decorative()
+        v.text("label", text, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) }))
+    })
+}
+
+/// The one prominent action: a full-width (or hugging) accent button. When disabled it stays a
+/// real button node carrying `ui.DISABLED`, so assistive tech announces a dimmed button rather
+/// than plain text, and the engine drops its routes.
+priv fn primary_button(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, theme: ui.tokens.Theme, enabled: bool, move msg: Msg) {
+    let bg = accent_color(theme)
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let font = ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
+    if enabled {
+        let id = v.scope_id().child(key)
+        let st = v.style(ui.Style {
+            font
+            bg: .Some(bg)
+            hover_bg: .Some(ui.Color.over_srgb(bg, ui.Color.srgb(0u8, 0u8, 0u8, 1.0), 0.08))
+            pressed_bg: .Some(ui.Color.over_srgb(bg, ui.Color.srgb(0u8, 0u8, 0u8, 1.0), 0.18))
+            color: .Some(white)
+            border_w: 1.0
+            border: .Some(accent_mark(theme))
+            radius: 9.0
+            pad: ui.Insets.xy(16.0, 8.0)
+            focus_for: id
+        })
+        v.button_box(key, label, w, .Fixed { pt: 40.0 }, st, move msg)
+    } else {
+        let st = v.style(ui.Style {
+            font
+            bg: .Some(bg)
+            color: .Some(white)
+            border_w: 1.0
+            border: .Some(accent_mark(theme))
+            radius: 9.0
+            pad: ui.Insets.xy(16.0, 8.0)
+            opacity: 0.45
+        })
+        v.button_box(key, label, w, .Fixed { pt: 40.0 }, st, move msg)
+        v.describe(ui.DISABLED, "")
+    }
+}
+
+/// The destructive action as an outline: no fill to confuse with the crimson primary beside it,
+/// with the consequence spelled out in its label.
+priv fn danger_outline_button(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, theme: ui.tokens.Theme, t: ui.Theme, move msg: Msg) {
+    let danger = danger_color(theme)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Center)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, danger, 0.12))
+        pressed_bg: .Some(ui.Color.over_srgb(t.surface, danger, 0.22))
+        color: .Some(danger)
+        border_w: 1.5
+        border: .Some(danger)
+        radius: 9.0
+        pad: ui.Insets.xy(14.0, 8.0)
+        focus_for: id
+    })
+    v.button_box(key, label, w, .Fixed { pt: 40.0 }, st, move msg)
+}
+
+/// The output-format picker: one segment per valid target, filling the row.
+priv fn format_segments(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.Theme) {
+    let plate_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.45))
+        radius: 9.0
+        pad: ui.Insets.all(3.0)
+    })
+    let sel_bg = accent_color(theme)
+    let sel_fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    v.row("format_segments", ui.Box { style: plate_st, w: .Fill, h: .Fixed { pt: 32.0 }, gap: 2.0, align: .Center }, |mut v| {
+        for i in 0..s.valid_outputs.len() {
+            let label = s.valid_outputs[i].label()
+            let picked = selected_index(s) == .Some(i)
+            let id = v.scope_id().child(label)
+            let base = if picked { sel_bg } else { t.surface }
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(12.5, if picked { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+                bg: .Some(if picked { sel_bg } else { ui.Color.clear() })
+                hover_bg: .Some(if picked { ui.Color.over_srgb(base, ui.Color.srgb(0u8, 0u8, 0u8, 1.0), 0.08) } else { ui.Color.over_srgb(base, t.text, 0.07) })
+                pressed_bg: .Some(if picked { ui.Color.over_srgb(base, ui.Color.srgb(0u8, 0u8, 0u8, 1.0), 0.16) } else { ui.Color.over_srgb(base, t.text, 0.14) })
+                color: .Some(if picked { sel_fg } else { t.muted })
+                border_w: if picked { 1.0 } else { 0.0 }
+                border: .Some(accent_mark(theme))
+                radius: 7.0
+                pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 }
+                focus_for: id
+            })
+            v.button_box(label, label, .Fill, .Fixed { pt: 26.0 }, st, Msg.PickFormat { index: i })
+            v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    })
+}
+
+/// The progress bar with its percentage, or the spinner while no progress is measured.
+priv fn draw_progress(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.Theme) {
+    if s.progress is .Some(p) {
+        let fraction: f32 = ui.clamp01(p.to_u64().to_f32() / 1000.0)
+        let rest = 1.0 - fraction
+        let cols: [ui.GridTrack; 2] = if fraction <= 0.0 {
+            [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
+        } else if rest <= 0.0 {
+            [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
+        } else {
+            [.Fr { n: fraction }, .Fr { n: rest }]
+        }
+        let track_st = v.style(ui.Style {
+            corners: .Capsule
+            bg: .Some(t.border.with_alpha(0.45))
+            clip_children: true
+        })
+        let pct_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+        v.row("progress_row", ui.Box { align: .Center, gap: 10.0 }, |mut v| {
+            v.grid("progress", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }, cols, |mut v| {
+                let fill_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(accent_mark(theme))
+                    opacity: if fraction > 0.0 { 1.0 } else { 0.0 }
+                })
+                v.col("fill", ui.Box { w: .Fill, h: .Fill, style: fill_st }, |mut _v| {})
+                v.spacer("rest", .Fill, .Fixed { pt: 6.0 })
+            })
+            v.text("progress_pct", progress_text(p), pct_st)
+        })
+    }
+}
+
+/// The status text the file card already shows (`Detected: …`), which the slot leaves blank.
+fn detected_text_or_empty(s: State) -> str {
+    match s.detected_format {
+        .Some(fmt) => detected_text(fmt)
+        .None => ""
+    }
+}
+
+/// The reserved status slot: converting progress, or the latest status in full inside a scroll
+/// area, so messages never push the controls off the window.
+priv fn status_slot(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.Theme) {
+    let est_h = status_est_height(mut v, s)
+    // A status card carries its title, icon and padding on top of the wrapped message.
+    let cap: f32 = if is_card_status(s) { 96.0 } else { 64.0 }
+    let need: f32 = if is_card_status(s) { est_h + 32.0 } else { est_h + 4.0 }
+    let slot_h: f32 = if s.converting || s.status.is_empty() || s.status == detected_text_or_empty(s) {
+        52.0
+    } else if need > cap {
+        cap
+    } else if need < 52.0 {
+        52.0
+    } else {
+        need
+    }
+    v.col("status_slot", ui.Box { w: .Fill, h: .Fixed { pt: slot_h } }, |mut v| {
+        if s.converting {
+            let st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+            if s.progress is .Some(_) {
+                v.row("status_row", ui.Box { align: .Baseline, gap: 10.0 }, |mut v| {
+                    v.text("status_text", s.status, st)
+                    v.space()
+                    ui.kit.button(mut v, "cancel_btn", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CancelClicked)
+                })
+                draw_progress(mut v, s, theme, t)
+            } else {
+                v.row("progress_row", ui.Box { align: .Baseline, gap: 10.0 }, |mut v| {
+                    ui.kit.spinner(mut v, "spinner", 16.0, accent_mark(theme))
+                    v.text("status_text", s.status, st)
+                    v.space()
+                    ui.kit.button(mut v, "cancel_btn", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CancelClicked)
+                })
             }
-            if s.detected_format is .Some(fmt) {
-                v.text("detected", detected_text(fmt), label_st)
-            }
-            v.row("output_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text("output_label", "Output:", label_st)
-                v.field("output_field", "Select output path...", s.output_path, ui.FieldSpec { w: .Fixed(420.0) }, |move val| Msg.OutputChanged { value: move val })
-                v.button("browse_output", "Save As...", .BrowseOutput)
-            }
-            if s.detected_format is .Some(fmt) {
-                if s.valid_outputs.is_empty() {
-                    v.text("format_empty", "No supported output formats for ${fmt.label()}", label_st)
-                } else {
-                    v.row("format_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                        v.text("format_label", "Output format:", label_st)
-                        v.col("format_box", ui.Box { w: .Fixed(220.0) }) { mut v =>
-                            ui.kit.select(mut v, "format_select", "", format_labels(s), selected_index(s), s.format_open, .Dark, .ToggleFormatMenu, |i| Msg.PickFormat { index: i })
-                        }
-                    }
+        } else if !s.status.is_empty() && s.status != detected_text_or_empty(s) {
+            status_message(mut v, s, theme, t)
+        }
+    })
+}
+
+/// Estimated wrapped height of the status text at the current width, from its measured width
+/// (with headroom for word wrap), so the slot can grow to fit ordinary messages outright and
+/// only scroll — with its cue — past four lines.
+/// The text the status slot actually shows (card titles and shortened paths included), whose
+/// wrapped height the slot is sized from.
+priv fn display_status_text(s: State) -> str {
+    if is_card_status(s) {
+        let (title, body) = error_parts(s.status)
+        "${title} ${status_card_body(s, body)}"
+    } else {
+        s.status.clone()
+    }
+}
+
+priv fn status_est_height(mut v: ui.View<Msg>, s: State) -> f32 {
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let text_w = v.measure_text(display_status_text(s), font)
+    let avail = v.vp().w - 40.0
+    if avail <= 0.0 {
+        return 52.0
+    }
+    text_w / avail * 17.0 * 1.2
+}
+
+/// A small chevron chip at the slot's bottom-right corner, marking that the status scrolls.
+/// No fade strip: nothing dims the text itself.
+priv fn scroll_cue(mut v: ui.View<Msg>, t: ui.Theme) {
+    let chip_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.50))
+        radius: 10.0
+        pad: ui.Insets.all(3.0)
+    })
+    v.col("scroll_cue", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.spacer("cue_top", .Fixed { pt: 0.0 }, .Fill)
+        v.row("cue_row", ui.Box { w: .Fill }, |mut v| {
+            v.space()
+            v.col("cue_chip", ui.Box { style: chip_st, w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } }, |mut v| {
+                v.decorative()
+                v.system_symbol("cue_icon", "chevron.down", 14.0, 11.0, ui.FACE_REGULAR, ui.IconTint.Color { color: t.muted })
+            })
+        })
+    })
+}
+
+/// Whether the status is an error (as opposed to a warning, success or cancellation, which
+/// stay plain coloured text so the states differ in form, not only in colour).
+priv fn is_error_status(s: State) -> bool {
+    s.status.starts_with("Error") || s.status.starts_with("Could not detect")
+}
+
+/// Whether the status renders as the shared status card: error, warning and success alike,
+/// each with its own icon, bar colour and plain-worded title. Cancellation stays plain text.
+priv fn is_card_status(s: State) -> bool {
+    is_error_status(s) || s.status.starts_with("Warning") || s.status.starts_with("Conversion complete")
+}
+
+/// The status card's accent colour for this status.
+priv fn status_card_color(s: State, theme: ui.tokens.Theme) -> ui.Color {
+    if is_error_status(s) {
+        error_color(theme)
+    } else if s.status.starts_with("Warning") {
+        warn_color(theme)
+    } else {
+        ok_color(theme)
+    }
+}
+
+/// The status card's icon for this status.
+priv fn status_card_icon(s: State) -> str {
+    if is_error_status(s) {
+        "exclamationmark.octagon"
+    } else if s.status.starts_with("Warning") {
+        "exclamationmark.triangle"
+    } else {
+        "checkmark.circle"
+    }
+}
+
+/// Splits `Error: <message>` into its plain-worded title and the message under it.
+priv fn error_parts(status: str) -> (str, str) {
+    let n = status.len()
+    for i in 0..n - 1u64 {
+        if status.byte(i) == ':' && status.byte(i + 1u64) == ' ' {
+            return ("${status[0..i]}", "${status[i + 2u64..n]}")
+        }
+    }
+    ("Error", "${status}")
+}
+
+/// The body text the card actually shows: file names for success and warning (the full path
+/// stays in the accessibility value), the message itself for errors.
+priv fn status_card_body(s: State, body: str) -> str {
+    if s.status.starts_with("Conversion complete") {
+        base_name(s.outcome_output)
+    } else if s.status.starts_with("Warning") {
+        // The warning text itself; the saved name is shown by Show in Finder, and the full
+        // status (saved path included) stays in the node's accessibility value.
+        if s.outcome_warning.is_empty() { body.clone() } else { s.outcome_warning.clone() }
+    } else {
+        body.clone()
+    }
+}
+
+/// A finished-outcome status as a neutral card: a kind-coloured bar and icon, a plain-worded
+/// title, and the message in ordinary text — error, warning and success read apart by icon,
+/// wording and form in greyscale, and none of them is the crimson accent.
+priv fn status_card(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.Theme) {
+    let (title, body) = error_parts(s.status)
+    let shown = status_card_body(s, body.clone())
+    let orange = status_card_color(s, theme)
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.45))
+        radius: 10.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(orange)
+        corners: .Capsule
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(orange) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.text) })
+    v.col("status_card", ui.Box { style: card_st, w: .Fill, h: .Fill }, |mut v| {
+        v.row("status_row", ui.Box { align: .Center, gap: 10.0, h: .Fill }, |mut v| {
+            v.col("status_bar", ui.Box { style: bar_st, w: .Fixed { pt: 3.0 }, h: .Fill }, |mut v| {
+                v.decorative()
+            })
+            v.decorative()
+            v.system_symbol("status_icon", status_card_icon(s), 20.0, 17.0, ui.FACE_REGULAR, ui.IconTint.Color { color: orange })
+            v.col("status_texts", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, |mut v| {
+                v.text("status_title", title, title_st)
+                v.scroll("status_body_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.text_box("status_body", shown.clone(), .Fill, .Hug, body_st)
                 }
-            }
-            if s.detected_format is .Some(fmt) {
-                match fmt.category() {
-                    .Image => if s.selected_output is .Some(.Jpeg) {
-                        v.row("options_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                            v.text("quality_label", "Quality: ${s.quality}", label_st)
-                            ui.kit.slider(mut v, "quality_slider", "JPEG quality", s.quality.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: 220.0 }, .Dark, |val| Msg.QualityChanged { value: val })
-                        }
-                    } else {
-                        v.text("options_row", "Lossless / format default options", label_st)
-                    }
-                    .Video => v.row("options_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                        v.text("crf_label", "CRF: ${s.crf}", label_st)
-                        ui.kit.slider(mut v, "crf_slider", "lower = better quality", s.crf.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 51.0, step: 1.0, width: 220.0 }, .Dark, |val| Msg.CrfChanged { value: val })
-                    }
-                    .Audio => v.text("options_row", "Audio output: WAV (decode only)", label_st)
-                    .Document => v.text("options_row", "Document conversion (text-based)", label_st)
+                if shown != body {
+                    // The full text stays available to assistive tech as the node's value.
+                    v.describe(0u8, body)
                 }
-            }
-            v.row("convert_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                ui.kit.button(mut v, "convert_btn", "Convert", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: !can_convert(s) }, .Dark, .ConvertClicked)
-                if s.converting {
-                    ui.kit.spinner(mut v, "spinner", 18.0, ui.Color.srgb(100u8, 160u8, 255u8, 1.0))
-                    v.text("converting_label", "Converting...", label_st)
-                }
-            }
-            ui.kit.divider_h(mut v, "status_sep", .Dark)
-            if !s.status.is_empty() {
-                let st = v.style(ui.Style { color: .Some(status_color(s)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+            })
+        })
+    })
+}
+
+/// The latest status in full: a clipped scroll area (the text keeps its natural height, so it
+/// really scrolls) with a chevron cue when it runs past the slot.
+priv fn status_message(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.Theme) {
+    let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(status_color_themed(s, theme)) })
+    let clip_st = v.style(ui.Style { clip_children: true })
+    let overflow = status_est_height(mut v, s) + (if is_card_status(s) { 32.0 } else { 4.0 }) > (if is_card_status(s) { 96.0 } else { 64.0 })
+    v.stack("status_area", ui.Box { w: .Fill, h: .Fill, style: clip_st }, |mut v| {
+        if is_card_status(s) {
+            status_card(mut v, s, theme, t)
+        } else {
+            v.scroll("status_scroll", ui.Box { w: .Fill, h: .Fill, style: clip_st }) { mut v =>
                 v.text_box("status", s.status, .Fill, .Hug, st)
             }
         }
+        if overflow {
+            scroll_cue(mut v, t)
+        }
+    })
+}
+
+/// A left press on Convert right after a file dialog. The dialog hands key-window status back
+/// late, and Blood's `ui` cancels a held press on window blur, so waiting for the release can
+/// lose the click. Every other click starts on release as usual.
+priv fn convert_press(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        ui.InputKind.Down { button, .. } => if button is ui.Button.Left { ui.Reply.Send(Msg.ConvertPressed) } else { ui.Reply.Pass }
+        _ => ui.Reply.Pass
     }
-        ui.kit.dialog(mut v, "about_dialog", s.show_about, "About File Converter", .Dark, .CloseAbout) { mut v =>
-            v.text("about_title", "File Converter v0.3.0", v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }))
-            ui.kit.divider_h(mut v, "about_sep1", .Dark)
-            v.text("about_desc", "A local file converter for images, audio, documents, and video.", label_st)
-            v.text("about_conversions", "Supported conversions:", label_st)
-            let strong = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_BOLD) })
-            v.text("about_image_h", "Image:", strong)
-            v.text("about_image", "  Blood image library — PNG, JPEG, WEBP, BMP, GIF, TIFF", label_st)
-            v.text("about_audio_h", "Audio:", strong)
-            v.text("about_audio", "  Blood audio decoders — decode any to WAV", label_st)
-            v.text("about_doc_h", "Document:", strong)
-            v.text("about_doc", "  Pure Blood — Markdown, HTML, Text, PDF, CSV, JSON, TSV", label_st)
-            v.text("about_video_h", "Video:", strong)
-            v.text("about_video", "  Requires ffmpeg — MP4, MKV, WebM, MOV, AVI", label_st)
-            ui.kit.divider_h(mut v, "about_sep2", .Dark)
-            v.text("about_local", "All conversions run locally. No data leaves your machine.", label_st)
-            ui.kit.button(mut v, "about_close", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, .Dark, .CloseAbout)
+}
+
+/// The centred choose-a-file body shown before any input is chosen.
+priv fn empty_body(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.Theme) {
+    let tile_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.45))
+        radius: 16.0
+        pad: ui.Insets.all(15.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.aligned(17.0, ui.FACE_SEMIBOLD, .Center), color: .Some(t.text) })
+    let detail_st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(t.muted) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.col("empty_body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.spacer("empty_top", .Fixed { pt: 0.0 }, .Fill)
+        v.row("empty_middle", ui.Box { h: .Hug }, |mut v| {
+            v.spacer("empty_left", .Fill, .Fixed { pt: 0.0 })
+            v.col("choose_group", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                v.col("choose_icon", ui.Box { style: tile_st, w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 60.0 } }, |mut v| {
+                    v.decorative()
+                    v.system_symbol("icon", "folder", 30.0, 26.0, ui.FACE_REGULAR, ui.IconTint.Color { color: accent_mark(theme) })
+                })
+                v.text_box("choose_title", "Choose a file to convert", .Fill, .Hug, title_st)
+                v.text_box("choose_detail", "Images, audio, documents and video", .Fill, .Hug, detail_st)
+                primary_button(mut v, "browse_input", "Choose a file…", .Hug, theme, true, .BrowseInput)
+                v.text("choose_hint", "or type or paste a path", hint_st)
+                v.row("choose_path_row", ui.Box { w: .Fill, align: .Center }, |mut v| {
+                    v.spacer("choose_path_left", .Fill, .Fixed { pt: 0.0 })
+                    v.col("choose_path_box", ui.Box { w: .Fixed { pt: 320.0 }, h: .Hug }, |mut v| {
+                        v.stack("input_field_stack", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }, |mut v| {
+                            let spec = field_spec(mut v, "input_field", theme, t, .Fill)
+                            v.field("input_field", "", s.input_path, spec, |move val| Msg.InputChanged { value: move val })
+                            if s.input_path.is_empty() {
+                                placeholder_overlay(mut v, "input_placeholder", "Paste a file path", t)
+                            }
+                        })
+                        v.key(.Enter, ui.Mods {}, .SubmitTypedPath)
+                    })
+                    v.spacer("choose_path_right", .Fill, .Fixed { pt: 0.0 })
+                })
+            })
+            v.spacer("empty_right", .Fill, .Fixed { pt: 0.0 })
+        })
+        v.spacer("empty_bottom", .Fixed { pt: 0.0 }, .Fill)
+    })
+}
+
+/// A slider in the window crimson, otherwise identical to the kit slider (drag, keyboard steps,
+/// Page/Home/End, and the percentage accessibility value): `ui.kit.slider` fills with the theme
+/// accent, a bright red-orange that would fight the wine crimson of the actions.
+priv fn accent_slider(mut v: ui.View<Msg>, key: str, label: str, value: f32, spec: ui.kit.SliderSpec, theme: ui.tokens.Theme, t: ui.Theme, reversed: bool, on_change: |f32| -> Msg) {
+    let width: f32 = if spec.width > 16.0 { spec.width } else { 190.0 }
+    let ratio = ui.kit.slider_ratio(value, spec)
+    // Display ratio: when reversed (CRF), better quality is to the right, so the thumb and the
+    // accessibility percentage follow the displayed position, not the stored value.
+    let shown = if reversed { 1.0 - ratio } else { ratio }
+    let travel = width - 16.0
+    let thumb_x = travel * shown
+    let fill_w = if shown > 0.0 { thumb_x + 8.0 } else { 0.0 }
+    let pct = std.f32.round(shown * 100.0).to_u64()
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 24.0 } }, |mut v| {
+        let owner = v.scope_id().child("action")
+        // Right/Up (and activation) always step toward the right/better end of the display.
+        let step_dir: i64 = if reversed { -1 } else { 1 }
+        let inc_msg = on_change(ui.kit.slider_step_by(value, step_dir, spec))
+        let dec_msg = on_change(ui.kit.slider_step_by(value, -step_dir, spec))
+        let page_inc = on_change(ui.kit.slider_step_by(value, 10i64 * step_dir, spec))
+        let page_dec = on_change(ui.kit.slider_step_by(value, -10i64 * step_dir, spec))
+        let min_msg = on_change(ui.kit.slider_from_ratio(if reversed { 1.0 } else { 0.0 }, spec))
+        let max_msg = on_change(ui.kit.slider_from_ratio(if reversed { 0.0 } else { 1.0 }, spec))
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(ui.Color.clear())
+            pad: ui.Insets.zero()
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, inc_msg.clone())
+        v.describe_u64(0u8, pct)
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .Cancel { return .None }
+            let span = ev.rect.w - 16.0
+            let r = if span > 0.0 { (ev.x - ev.rect.x - 8.0) / span } else { 0.0 }
+            let next = ui.kit.slider_from_ratio(if reversed { 1.0 - r } else { r }, spec)
+            if next == value { .None } else { .Some(on_change(next)) }
+        })
+        v.on_key(.Left, ui.Mods {}, dec_msg.clone())
+        v.on_key(.Down, ui.Mods {}, move dec_msg)
+        v.on_key(.Right, ui.Mods {}, inc_msg.clone())
+        v.on_key(.Up, ui.Mods {}, move inc_msg)
+        v.on_key(.PageDown, ui.Mods {}, move page_dec)
+        v.on_key(.PageUp, ui.Mods {}, move page_inc)
+        v.on_key(.Home, ui.Mods {}, move min_msg)
+        v.on_key(.End, ui.Mods {}, move max_msg)
+        v.stack("visual", ui.Box.fill(), |mut v| {
+            v.decorative()
+            v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+                let track_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(t.subtle.with_alpha(0.42))
+                    clip_children: true
+                })
+                v.row("track", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: track_st }, |mut v| {
+                    let fill_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(accent_mark(theme))
+                        opacity: if shown > 0.0 { 1.0 } else { 0.0 }
+                    })
+                    v.col("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st }, |mut _v| {})
+                })
+            })
+            v.row("thumb_row", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: thumb_x, top: 0.0, right: travel - thumb_x, bottom: 0.0 } }) }, |mut v| {
+                let thumb_bg = if theme is .Dark { t.text } else { t.bg }
+                let thumb_st = v.style(ui.Style {
+                    corners: .Circle
+                    bg: .Some(thumb_bg)
+                    border_w: 1.0
+                    border: .Some(t.subtle.with_alpha(0.40))
+                    shadow_blur: 2.0
+                    shadow_dy: 0.5
+                    shadow_alpha: 0.24
+                    focus_for: owner
+                })
+                v.col("thumb", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: thumb_st }, |mut _v| {})
+            })
+        })
+    })
+}
+
+/// The conversion-options slot: the relevant slider, a plain hint for the rest, or blank. Its
+/// height is fixed so the footer never jumps when the format changes.
+priv fn options_slot(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.Theme) {
+    v.col("options_slot", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 } }, |mut v| {
+        if s.detected_format is .Some(fmt) {
+            let label_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+            let value_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+            match fmt.category() {
+                .Image => if s.selected_output is .Some(.Jpeg) {
+                    v.row("options_row", ui.Box { align: .Center, gap: 12.0, h: .Fill }, |mut v| {
+                        v.text("quality_label", "JPEG quality", label_st)
+                        accent_slider(mut v, "quality_slider", "JPEG quality", s.quality.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: 190.0 }, theme, t, false, |val| Msg.QualityChanged { value: val })
+                        v.text("quality_value", "${s.quality}", value_st)
+                    })
+                } else {
+                }
+                .Video => v.col("options_row", ui.Box { gap: 2.0, h: .Fill }, |mut v| {
+                    let ends_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+                    let crf_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+                    v.row("crf_row", ui.Box { align: .Center, gap: 10.0 }, |mut v| {
+                        v.text("crf_label", "Quality", label_st)
+                        v.col("crf_slider_box", ui.Box { w: .Fixed { pt: 190.0 }, gap: 1.0 }, |mut v| {
+                            accent_slider(mut v, "crf_slider", "Video quality", s.crf.to_f32(), ui.kit.SliderSpec { min: 0.0, max: 51.0, step: 1.0, width: 190.0 }, theme, t, true, |val| Msg.CrfChanged { value: val })
+                            v.row("crf_ends", ui.Box { align: .Center }, |mut v| {
+                                v.text("crf_smaller", "Smaller file", ends_st)
+                                v.space()
+                                v.text("crf_better", "Better quality", ends_st)
+                            })
+                        })
+                        v.text("crf_value", "CRF ${s.crf}", crf_st)
+                    })
+                })
+                .Audio => {}
+                .Document => {}
+            }
+        }
+    })
+}
+
+/// The body once a file is chosen: its card, the format picker, options and the save location.
+priv fn file_body(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.Theme) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.45))
+        radius: 12.0
+        pad: ui.Insets.all(9.0)
+    })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let tile_st = v.style(ui.Style {
+        bg: .Some(accent_color(theme).with_alpha(0.14))
+        radius: 10.0
+        pad: ui.Insets.all(7.0)
+    })
+    let body_st = v.style(ui.Style { opacity: if s.converting { 0.55 } else { 1.0 } })
+    v.col("file_body", ui.Box { style: body_st, w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+        if s.converting {
+            v.describe(ui.DISABLED, "")
+        }
+        v.col("file_card", ui.Box { style: card_st, w: .Fill, h: .Hug }, |mut v| {
+            v.row("file_card_row", ui.Box { align: .Center, gap: 12.0 }, |mut v| {
+                v.col("file_icon", ui.Box { style: tile_st, w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 } }, |mut v| {
+                    v.decorative()
+                    v.system_symbol("icon", category_symbol(s), 24.0, 18.0, ui.FACE_REGULAR, ui.IconTint.Color { color: accent_mark(theme) })
+                })
+                v.col("file_texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    v.text_box("file_name", shorten_path(base_name(s.input_path), 28u64), .Fill, .Hug, name_st)
+                    v.text("file_meta", file_meta(s), meta_st)
+                })
+                v.col("card_actions", ui.Box { w: .Hug, gap: 2.0, h: .Hug }, |mut v| {
+                    ui.kit.button(mut v, "browse_input", "Change…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .BrowseInput)
+                    quiet_button(mut v, "toggle_path_btn", if s.show_input_path { "Hide path" } else { "Edit path" }, t, .ToggleInputPath)
+                })
+            })
+        })
+        if s.show_input_path {
+            v.col("input_section", ui.Box { gap: 5.0 }, |mut v| {
+                v.row("input_row", ui.Box { align: .Center, gap: 8.0 }, |mut v| {
+                    v.text("input_label", "File path", label_st)
+                    let spec = field_spec(mut v, "input_field", theme, t, .Fill)
+                    v.field("input_field", "File path", s.input_path, spec, |move val| Msg.InputChanged { value: move val })
+                })
+            })
+        }
+        v.col("format_section", ui.Box { gap: 4.0 }, |mut v| {
+            ui.kit.section_heading(mut v, "format_heading", "CONVERT TO", theme)
+            if s.detected_format is .Some(fmt) {
+                if s.valid_outputs.is_empty() {
+                    v.text("format_empty", "No supported output formats for ${fmt.label()}", meta_st)
+                } else if s.valid_outputs.len() == 1u64 {
+                    let single_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                    v.text("format_single", s.valid_outputs[0].label(), single_st)
+                } else {
+                    format_segments(mut v, s, theme, t)
+                }
+            } else {
+                v.text("format_empty", "Waiting for a recognised file type…", meta_st)
+            }
+        })
+        options_slot(mut v, s, theme, t)
+        v.col("save_section", ui.Box { gap: 3.0 }, |mut v| {
+            v.row("save_head", ui.Box { align: .Center }, |mut v| {
+                ui.kit.section_heading(mut v, "save_heading", "SAVE TO", theme)
+                v.space()
+                ui.kit.button(mut v, "browse_output", "Change…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .BrowseOutput)
+            })
+            v.stack("output_field_stack", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }, |mut v| {
+                let spec = field_spec(mut v, "output_field", theme, t, .Fill)
+                // Unfocused, the field is passed the middle-shortened path so the file name
+                // stays visible (an overlay cannot cover the field's own painted text, which
+                // the engine draws last — verified in renders). Focused, it is passed and
+                // edits only the real path; the full path is always its accessibility value.
+                let shown_output = if s.output_focused { s.output_path.clone() } else { shorten_path(s.output_path, 34u64) }
+                v.field("output_field", "", shown_output, spec, |move val| Msg.OutputChanged { value: move val })
+                if shown_output != s.output_path {
+                    v.describe(0u8, s.output_path)
+                }
+                if s.output_path.is_empty() {
+                    placeholder_overlay(mut v, "output_placeholder", "Output path", t)
+                }
+                if !s.output_focused && shown_output != s.output_path {
+                    // Only while the shortened display shows does a press get consumed, to
+                    // reveal the real path and focus the field (the arm re-focuses it);
+                    // every later press lands in the field normally.
+                    v.on_input(|move e| match e.kind {
+                        ui.InputKind.Down { .. } => ui.Reply.Send(Msg.SetOutputFocused { focused: true }),
+                        _ => ui.Reply.Pass
+                    })
+                }
+        })
+    })
+    })
+}
+
+/// The Replace confirmation's body: what stands at the output, the safe filled action naming
+/// the free file it will save as, and the destructive action spelled out in full. Shown as a
+/// centred dialog (not where Convert was), so a second click of a double-click on Convert
+/// lands on the scrim or the guarded buttons, never straight on Replace.
+priv fn replace_dialog_body(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme) {
+    let t = palette(theme)
+    let detail_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let warn = if theme is .Dark { ui.Color.srgb(230u8, 170u8, 40u8, 1.0) } else { ui.Color.srgb(180u8, 110u8, 0u8, 1.0) }
+    v.row("replace_head", ui.Box { align: .Center, gap: 10.0 }, |mut v| {
+        v.decorative()
+        v.system_symbol("replace_icon", "exclamationmark.triangle", 18.0, 16.0, ui.FACE_REGULAR, ui.IconTint.Color { color: warn })
+        v.text_box("replace_detail", "${shorten_path(s.output_path, CAPTION_CHARS)} already exists. Replacing it cannot be undone.", .Fill, .Hug, detail_st)
+    })
+    primary_button(mut v, "keep_both_btn", if s.keep_both_name.is_empty() { "Keep both" } else { "Keep both as ${s.keep_both_name}" }, .Fill, theme, true, .KeepBothClicked)
+    danger_outline_button(mut v, "replace_btn", "Replace existing file", .Fill, theme, t, .ReplaceClicked)
+    v.row("replace_actions", ui.Box { align: .Center }, |mut v| {
+        v.space()
+        ui.kit.button(mut v, "replace_cancel_btn", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, theme, .ReplaceCancelClicked)
+    })
+}
+
+/// The About dialog's Close button, right-aligned in its own row.
+priv fn about_close_row(mut v: ui.View<Msg>, theme: ui.tokens.Theme) {
+    v.row("about_actions", ui.Box { align: .Center }, |mut v| {
+        v.space()
+        ui.kit.button(mut v, "about_close", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .CloseAbout)
+    })
+}
+
+/// Draws the whole window content in `theme`.
+pub fn draw_state_themed(s: State, mut v: ui.View<Msg>, theme: ui.tokens.Theme) {
+    let t = palette(theme)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let about_name_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+    let about_desc_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    let about_credits_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.stack("root", ui.Box.fill(), |mut v| {
+        v.col("main", ui.Box {
+            h: .Fill
+            gap: 10.0
+            style: v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { left: 20.0, top: 30.0, right: 20.0, bottom: 8.0 } })
+        }) { mut v =>
+            v.row("header", ui.Box { align: .Center, h: .Fixed { pt: 26.0 } }) { mut v =>
+                v.text("title", "Bloodtype", title_st)
+                v.space()
+                flush_ghost_button(mut v, "about_btn", "About", t, .OpenAbout)
+            }
+            v.col("body", ui.Box { gap: 8.0, h: .Fill, w: .Fill }) { mut v =>
+                if s.file_view && !s.input_path.is_empty() {
+                    file_body(mut v, s, theme, t)
+                } else {
+                    empty_body(mut v, s, theme, t)
+                }
+            }
+            v.col("footer", ui.Box { gap: 8.0 }, |mut v| {
+                status_slot(mut v, s, theme, t)
+                if !s.input_path.is_empty() {
+                    v.row("convert_row", ui.Box { align: .Center, gap: 10.0, h: .Fixed { pt: 40.0 } }) { mut v =>
+                        if s.converting {
+                            primary_button(mut v, "convert_btn", "Converting…", .Fill, theme, false, .ConvertClicked)
+                        } else if !s.reveal_path.is_empty() {
+                            primary_button(mut v, "reveal_btn", "Show in Finder", .Hug, theme, true, .RevealClicked)
+                            if can_convert(s) {
+                                secondary_button(mut v, "again_btn", "Convert again", t, .ConvertAgainClicked)
+                            }
+                            v.space()
+                            ui.kit.button(mut v, "another_btn", "Convert another", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, .ConvertAnother)
+                        } else {
+                            primary_button(mut v, "convert_btn", "Convert", .Fill, theme, can_convert(s), .ConvertClicked)
+                            if s.after_dialog && can_convert(s) {
+                                v.on_input(|move e| convert_press(move e))
+                            }
+                        }
+                    }
+                }
+            })
+        }
+        if s.show_replace {
+            // A centred confirmation (not kit.dialog, whose backdrop and Escape share one
+            // message): backdrop clicks take the 500 ms guard, Escape and Cancel do not.
+            let scrim_alpha: f32 = if theme is .Dark { 0.56 } else { 0.36 }
+            let scrim_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha)) })
+            v.stack("replace_dialog", ui.Box { style: scrim_st, w: .Fill, h: .Fill }, |mut v| {
+                let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+                v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+                v.on_click(.ReplaceBackdropClicked)
+                v.decorative()
+                v.col("center", ui.Box.fill(), |mut v| {
+                    v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+                    v.row("middle", ui.Box { h: .Hug }, |mut v| {
+                        v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                        let panel_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border.with_alpha(0.35)), radius: 8.0, pad: ui.Insets.all(20.0) })
+                        v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 420.0 }, h: .Hug, gap: 14.0 }, |mut v| {
+                            v.describe_dialog()
+                            v.key(.Escape, ui.Mods {}, .ReplaceCancelClicked)
+                            let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                            v.text("title", "That file already exists", title_st)
+                            replace_dialog_body(mut v, s, theme)
+                        })
+                        v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+                    })
+                    v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+                })
+            })
+        }
+        ui.kit.dialog(mut v, "about_dialog", s.show_about, "About Bloodtype", theme, .CloseAbout) { mut v =>
+            v.text("about_version", "Version 0.4.0", about_name_st)
+            v.text_box("about_desc", "Convert images, audio, documents and video.", .Fill, .Hug, about_desc_st)
+            v.text_box("about_credits", "Video conversion uses the system FFmpeg. File formats are handled on this Mac; see THIRD-PARTY-NOTICES.md for the included components and their licences.", .Fill, .Hug, about_credits_st)
+            about_close_row(mut v, theme)
         }
     })
 }
@@ -411,13 +1542,121 @@ fn clamp_u64(value: f32, max: u64) -> u64 {
     snapped.to_u64()
 }
 
+/// Returns to the empty choose-a-file state for the next conversion, keeping the quality and
+/// CRF choices.
+pub fn reset_for_another(mut s: State) {
+    s.input_path = ""
+    s.input_size = .None
+    s.output_path = ""
+    s.output_suggested = false
+    s.replace_agreed_path = ""
+    s.show_replace = false
+    s.replace_opened_ms = 0u64
+    s.keep_both_name = ""
+    s.file_view = false
+    s.detected_format = .None
+    s.selected_output = .None
+    s.valid_outputs.clear()
+    s.status = ""
+    s.converting = false
+    s.cancel_requested = false
+    s.cancel_armed = false
+    s.show_input_path = false
+    s.output_focused = false
+    s.progress = .None
+    s.reveal_path = ""
+    s.after_dialog = false
+    s.outcome_warning = ""
+    s.outcome_output = ""
+    s.job = .None
+}
+
+/// Opens the written file's folder with the file selected. A relative path is made absolute first;
+/// a file that has since gone is reported instead of revealed.
+pub fn show_output(mut s: State) needs { std.sys.Fs, ui.desktop.Host } {
+    let target = absolute_path(s.reveal_path)
+    let present = try { std.sys.Fs.exists(target)? } catch { std.sys.IoError { .. } => false }
+    if !present {
+        s.reveal_path = ""
+        s.status = "Error: the file is no longer there: ${target}"
+        return
+    }
+    try {
+        ui.desktop.reveal_file(target)?
+    } catch {
+        ui.desktop.Error.Unsupported => s.status = "Error: could not show the file in Finder"
+        ui.desktop.Error.Failed { message } => s.status = "Error: ${message}"
+        ui.desktop.Error.InvalidInput { message } => s.status = "Error: ${message}"
+        ui.desktop.Error.InvalidUrl { message } => s.status = "Error: ${message}"
+    }
+}
+
 /// Handles one message. Dialogs and detection run here; the conversion
 /// itself is queued by `begin_conversion` and launched by the caller.
-pub fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    if !(msg is .PollResult) && !(msg is .JobFinished) {
+        s.after_dialog = false
+    }
+    if !(msg is .OutputChanged { .. }) && !(msg is .SetOutputFocused { .. }) && !(msg is .PollResult) && !(msg is .JobFinished) {
+        s.output_focused = false
+    }
+    // While a conversion runs the setup is locked: changing the file, format, options or
+    // paths mid-run would show the old result on the new card. Cancel, polls and About still work.
+    if s.converting && (msg is .InputChanged { .. } || msg is .OutputChanged { .. } || msg is .BrowseInput || msg is .BrowseOutput || msg is .PickFormat { .. } || msg is .QualityChanged { .. } || msg is .CrfChanged { .. } || msg is .ToggleInputPath) {
+        return
+    }
     match move msg {
-        .InputChanged { value } => apply_typed_input(mut s, value)
-        .OutputChanged { value } => apply_output_path(mut s, move value)
+        .InputChanged { value } => {
+            let was_len = s.input_path.len()
+            let new_len = value.len()
+            let pasted = new_len > was_len + 1u64
+            apply_typed_input(mut s, value)
+            s.input_size = file_size(s.input_path)
+            refresh_suggested_output(mut s)
+            if new_len == 0u64 {
+                s.file_view = false
+            } else if pasted && s.detected_format.is_some() {
+                s.file_view = true
+            }
+        }
+        .OutputChanged { value } => {
+            if !s.output_focused && shorten_path(s.output_path, 34u64) != s.output_path {
+                // First keyboard edit against the shortened display (Tab focus): map it onto
+                // the real path where the mapping is unambiguous — an append or backspace at
+                // the end, or a select-all replacement sharing no prefix — and adopt focus
+                // either way; anything else is dropped and the field re-syncs to the real
+                // path next frame, so a shortened string can never become the path.
+                let shown = shorten_path(s.output_path, 34u64)
+                if value.len() > shown.len() && value.starts_with(shown) {
+                    let suffix = value[shown.len()..value.len()].clone()
+                    let real = s.output_path.clone()
+                    s.output_focused = true
+                    apply_output_path(mut s, "${real}${suffix}")
+                } else if value.len() < shown.len() && shown.starts_with(value) {
+                    let cut = shown.len() - value.len()
+                    let real = s.output_path.clone()
+                    let kept = real.len() - cut
+                    s.output_focused = true
+                    apply_output_path(mut s, real[0..kept].clone())
+                } else if common_prefix_bytes(value, shown) < 8u64 {
+                    s.output_focused = true
+                    apply_output_path(mut s, move value)
+                } else {
+                    s.output_focused = true
+                }
+            } else {
+                s.output_focused = true
+                apply_output_path(mut s, move value)
+            }
+        }
+        .SetOutputFocused { focused } => {
+            s.output_focused = focused
+            if focused {
+                cmds.focus(ui.key("root").child("main").child("body").child("file_body").child("save_section").child("output_field_stack").child("output_field"))
+            }
+        }
         .BrowseInput => {
+            s.after_dialog = true
             let exts: Vec<str> = []
             for ext in INPUT_EXTENSIONS {
                 exts.push(ext.clone())
@@ -437,6 +1676,7 @@ pub fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.
             }
         }
         .BrowseOutput => {
+            s.after_dialog = true
             let exts: Vec<str> = []
             for fmt in s.valid_outputs {
                 exts.push(fmt.extension())
@@ -444,7 +1684,15 @@ pub fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.
             try {
                 let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save As"), allowed_extensions: move exts })?
                 if picked is .Some(path) {
+                    // The panel just asked about overwriting: agreement counts only when the
+                    // file existed as the dialog returned. `apply_output_path` clears any
+                    // earlier agreement first.
+                    let existed = file_converter.output_present(path)
+                    let chosen = path.clone()
                     apply_output_path(mut s, move path)
+                    if existed {
+                        s.replace_agreed_path = chosen
+                    }
                 }
             } catch {
                 ui.desktop.Error.Unsupported => s.status = "Error: could not open the save dialog"
@@ -453,76 +1701,200 @@ pub fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.
                 ui.desktop.Error.InvalidUrl { message } => s.status = "Error: ${message}"
             }
         }
-        .ToggleFormatMenu => s.format_open = !s.format_open
         .PickFormat { index } => {
-            s.format_open = false
             if index < s.valid_outputs.len() {
                 let fmt = s.valid_outputs[index]
                 select_output(mut s, fmt)
+                refresh_suggested_output(mut s)
             }
         }
-        .QualityChanged { value } => s.quality = clamp_u64(value, 100u64)
-        .CrfChanged { value } => s.crf = clamp_u64(value, 51u64)
-        .ConvertClicked => {
-            let _ = begin_conversion(mut s)
+        .QualityChanged { value } => {
+            s.reveal_path = ""
+            s.quality = clamp_u64(value, 100u64)
+            refresh_suggested_output(mut s)
         }
-        .PollResult => {}
+        .CrfChanged { value } => {
+            s.reveal_path = ""
+            s.crf = clamp_u64(value, 51u64)
+            refresh_suggested_output(mut s)
+        }
+        .ConvertClicked | .ConvertPressed => {
+            let _ = request_convert(mut s)
+        }
+        .ReplaceClicked => {
+            if s.show_replace && can_convert(s) && now_ms() - s.replace_opened_ms >= 500u64 {
+                s.replace_agreed_path = s.output_path.clone()
+                s.show_replace = false
+                let _ = begin_conversion(mut s)
+            }
+        }
+        .KeepBothClicked => {
+            if s.show_replace && can_convert(s) && now_ms() - s.replace_opened_ms >= 500u64 {
+                s.show_replace = false
+                // The folder is the user's choice now: a later format change keeps it.
+                s.output_path = file_converter.free_output_name(s.output_path)
+                let _ = begin_conversion(mut s)
+            }
+        }
+        .ReplaceCancelClicked => {
+            s.show_replace = false
+        }
+        .ReplaceBackdropClicked => {
+            // Backdrop clicks share the 500 ms guard with the buttons; the Cancel button
+            // and Escape (ReplaceCancelClicked) always work at once.
+            if now_ms() - s.replace_opened_ms >= 500u64 {
+                s.show_replace = false
+            }
+        }
+        .ToggleInputPath => {
+            s.show_input_path = !s.show_input_path
+            if s.show_input_path {
+                cmds.focus(ui.key("root").child("main").child("body").child("file_body").child("input_section").child("input_row").child("input_field"))
+            }
+        }
+        .CancelClicked => {
+            // Only a conversion in flight can be cancelled, and only once the first poll has
+            // armed it: a second click of the double-click that started the conversion must
+            // not cancel it. A further click changes nothing.
+            if s.converting && s.cancel_armed && !s.cancel_requested {
+                s.cancel_requested = true
+                s.status = "Cancelling…"
+            }
+        }
+        .ConvertAgainClicked => {
+            // Re-running asks like any other conversion: agreement is never granted here, so
+            // an output that now exists gets the confirmation (or a free name) first.
+            if !s.converting && !s.reveal_path.is_empty() {
+                let _ = request_convert(mut s)
+            }
+        }
+        .SubmitTypedPath => {
+            if !s.input_path.is_empty() {
+                if s.detected_format.is_none() {
+                    if s.output_path.is_empty() || s.output_suggested {
+                        s.output_path = s.input_path.clone()
+                        s.output_suggested = true
+                    }
+                    detect_input(mut s)
+                }
+                if s.detected_format.is_some() {
+                    s.file_view = true
+                }
+            }
+        }
+        .RevealClicked => show_output(mut s)
+        .ConvertAnother => reset_for_another(mut s)
+        .PollResult | .JobFinished => {
+            if s.converting {
+                s.cancel_armed = true
+            } else {
+                // A finished conversion may have taken the suggested name: show the next
+                // free one straight away, before the next Convert click.
+                refresh_suggested_output(mut s)
+            }
+        }
         .OpenAbout => s.show_about = true
         .CloseAbout => s.show_about = false
     }
 }
 
-fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    sh.window_with(ui.app.MAIN, "File Converter", ui.app.WindowSpec {
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, wake_fd: i32) {
+    sh.window_with(ui.app.MAIN, "Bloodtype", ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size { w: 720.0, h: 520.0 }
-            min: .Some(ui.app.Size { w: 500.0, h: 400.0 })
+            initial_size: ui.app.Size { w: 560.0, h: 484.0 }
+            min: .Some(ui.app.Size { w: 480.0, h: 480.0 })
         }
+        theme: .Dark
     })
     if s.converting {
         sh.every("poll", std.time.millis(100), .PollResult)
+        // Wakes the window the moment a conversion finishes; Runner watches the read end.
+        if wake_fd >= 0i32 {
+            sh.fd(wake_fd, .JobFinished)
+        }
     }
 }
 
-/// Opens the File Converter window and runs it until closed.
-pub fn run_gui() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+/// Once per turn: forwards a Cancel request to the conversion in flight, then copies that
+/// conversion's measured progress into the state for the next frame.
+pub fn sync_job(mut s: State, active: file_converter.Job) {
+    if s.cancel_requested {
+        active.request_cancel()
+        s.cancel_requested = false
+    }
+    // Progress belongs to the conversion in flight. Once its outcome is applied, or while a queued
+    // job has not started, `active` still holds the previous job's figures, so nothing is copied.
+    if s.converting && s.job.is_none() {
+        s.progress = active.progress()
+    }
+}
+
+/// Opens the Bloodtype window and runs it until closed.
+pub fn run_gui() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
     scope {
+        // Nonblocking socket pair: the worker writes a byte when an outcome is in the slot, and
+        // `Shell.fd` on the read end wakes the window at once instead of on the next 100 ms poll.
+        // If it cannot be opened, polling still applies the result. The defer fires at scope
+        // exit, after the teardown below has joined the worker, so both ends are closed on
+        // every path and never while the worker can still write.
+        let wake_rd: i32 = -1i32
+        let wake_wr: i32 = -1i32
+        try {
+            let (rfd, wfd): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+            wake_rd = std.os.into_raw(move rfd)
+            wake_wr = std.os.into_raw(move wfd)
+        } catch {
+            std.sys.IoError { .. } => {
+                wake_rd = -1i32
+                std.sys.Stdio.eprintln("Warning: could not open the completion wake pair; using polling")
+            }
+        }
+        defer {
+            if wake_rd >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(wake_rd)) }
+            if wake_wr >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(wake_wr)) }
+        }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         let s = State {}
         let slot: std.sync.Shared<std.sync.Mutex<Option<ConvertOutcome>>> =
             std.sync.Shared.new_mutex<Option<ConvertOutcome>>(.None)
-        let ch: std.sync.Channel<ConvertJob> = std.sync.Channel.new<ConvertJob>(4u64)
+        let ch: std.sync.Channel<ConvertRequest> = std.sync.Channel.new<ConvertRequest>(4u64)
         let sink = ch.sink()
         let worker = fork {
-            job_loop(ch, slot.share())
+            job_loop(ch, slot.share(), wake_wr)
         }
+        // The UI's handle on the conversion in flight: cancel and progress go through it.
+        let active: file_converter.Job = file_converter.Job.new()
         while r.next(
             mut s,
-            shell,
-            { _w, st, mut v => draw_state(st, mut v) },
+            { st, mut sh => shell(st, mut sh, wake_rd) },
+            { _w, st, mut v => draw_state_themed(st, mut v, .Dark) },
             // The result is applied while handling the poll, so the same turn redraws it.
             // Applying it after `next` returns would leave the old frame on screen.
             { mut st, move m, mut c =>
-                if m is .PollResult {
+                if m is .PollResult || m is .JobFinished {
+                    drain_job_finished(wake_rd)
                     let _applied = poll_slot(mut st, slot)
+                    // Progress is read on the same poll, so the frame this turn draws shows it.
+                    sync_job(mut st, active)
                 }
                 update(mut st, move m, mut c)
             },
         ) {
-            if s.job is .Some(_) {
-                clear_slot(slot)
-                let .Some(job) = take_pending_job(mut s) else {
-                    continue
-                }
-                let _sent = sink.send(move job)
-            }
+            sync_job(mut s, active)
+            start_pending(mut s, sink, mut active, slot)
         }
+        // Closing or quitting asks the conversion in flight to stop. The worker then either fails
+        // it at its first checkpoint or finishes it, and drains any request still queued, which
+        // carries this same cancelled `Job`.
+        active.request_cancel()
         sink.close()
         let _joined = std.tasks.Task.join(move worker)
-        std.sync.Channel.release(move ch)
+        // The worker has drained the queue by now; any request left in it still gives its share back.
+        std.sync.Channel.close_drain(move ch, |move req: ConvertRequest| { drop_request(move req) })
         std.sync.Shared.release_mutex(move slot)
         sink.release()
+        active.release()
         0u8
     }
 }

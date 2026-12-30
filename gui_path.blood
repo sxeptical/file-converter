@@ -1,0 +1,87 @@
+namespace file_converter.gui
+
+/// Characters a path may take on the read-only caption before it is shortened in the middle.
+pub const CAPTION_CHARS: u64 = 56u64
+
+/// Shortest width `shorten_path` works to; smaller requests are raised to it.
+priv const MIN_SHORTEN_CHARS: u64 = 8u64
+
+/// Byte offset of every character start in `s`, then `s.len()`: character `k` spans
+/// `cuts[k]..cuts[k + 1]`, so slicing by character index never splits a UTF-8 sequence.
+priv fn char_cuts(s: str) -> Vec<u64> {
+    let cuts: Vec<u64> = []
+    for i in 0..s.len() {
+        if s.is_char_boundary(i) {
+            cuts.push(i)
+        }
+    }
+    cuts.push(s.len())
+    cuts
+}
+
+/// Elides the middle of the name made of characters `start..end` of `path` so it fits `room`
+/// characters, keeping the extension whenever it is short enough. A leading dot is part of the
+/// name, not an extension.
+priv fn elide_name(path: str, cuts: Vec<u64>, start: u64, end: u64, room: u64) -> str {
+    if end - start <= room {
+        return "${path[cuts[start]..cuts[end]]}"
+    }
+    let ext_n: u64 = 0u64
+    let from = start + 1u64
+    for k in from..end {
+        if path.byte(cuts[k]) == '.' {
+            ext_n = end - k
+        }
+    }
+    let tail_n: u64 = if ext_n > 0u64 && ext_n <= room / 2u64 { ext_n } else { room / 2u64 }
+    let head_n: u64 = room - 1u64 - tail_n
+    "${path[cuts[start]..cuts[start + head_n]]}…${path[cuts[end - tail_n]..cuts[end]]}"
+}
+
+/// Shortens `path` to at most `max_chars` characters by eliding its middle, so the file name and
+/// its extension stay visible. Counts characters, not bytes, and never splits one. The result is
+/// for display only: the editable field keeps the real path.
+pub fn shorten_path(path: str, max_chars: u64) -> str {
+    let limit: u64 = if max_chars < MIN_SHORTEN_CHARS { MIN_SHORTEN_CHARS } else { max_chars }
+    let cuts = char_cuts(path)
+    let n: u64 = cuts.len() - 1u64
+    if n <= limit {
+        return path.clone()
+    }
+    // The character index just after the last '/', when there is one.
+    let base_start: u64 = 0u64
+    let has_dir = false
+    for k in 0..n {
+        if path.byte(cuts[k]) == '/' {
+            base_start = k + 1u64
+            has_dir = true
+        }
+    }
+    let base_n: u64 = n - base_start
+    if has_dir && base_n + 2u64 <= limit {
+        // The directory head, an ellipsis, and the whole file name.
+        let head_n: u64 = limit - base_n - 2u64
+        return "${path[0u64..cuts[head_n]]}…/${path[cuts[base_start]..cuts[n]]}"
+    }
+    let prefix: str = if has_dir { "…/" } else { "" }
+    let room: u64 = if has_dir { limit - 2u64 } else { limit }
+    let name = elide_name(path, cuts, base_start, n, room)
+    "${prefix}${name}"
+}
+
+/// `raw` as an absolute path. A relative path is taken against the working directory, which is
+/// where the conversion wrote it, so it names the same file.
+pub fn absolute_path(raw: str) -> str needs { std.sys.Fs } {
+    if raw.len() > 0u64 && raw.byte(0u64) == '/' {
+        return std.path.normalize(raw)
+    }
+    let cwd: str = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    std.path.normalize(std.path.join(cwd, raw))
+}
+
+/// The percentage caption for a progress reading in thousandths, such as `42%`.
+pub fn progress_text(permille: u32) -> str {
+    let capped: u64 = permille.to_u64()
+    let pct: u64 = if capped > 1000u64 { 100u64 } else { capped / 10u64 }
+    "${pct}%"
+}

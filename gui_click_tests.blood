@@ -1,0 +1,148 @@
+namespace file_converter.gui
+
+// Pointer-level tests for Convert, with the real Move/Down/Up/Cancel path. `Cancel` is what a
+// window blur delivers. A headless scene redraws after messages only, so state changed directly
+// needs `invalidate` before the next step.
+
+fn click_on(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    update(mut s, move m, mut c)
+    move c
+}
+
+/// Fills in both paths (through Save As when `dialog`), presses Convert, optionally blurs or
+/// finishes the conversion while the button is held, releases, and counts conversions started.
+priv fn conversions_started(dialog: bool, blur: bool, finish_while_held: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, ui.WindowHost } {
+    let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = State {}
+    let text = ui.OutlineText {}
+    apply_typed_input(mut app, "pic.png")
+    app.file_view = true
+    let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+    let root = ui.key("root")
+    let save_id = root.child("main").child("body").child("file_body").child("save_section").child("save_head").child("browse_output")
+    let convert_id = root.child("main").child("footer").child("convert_row").child("convert_btn")
+    if dialog {
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("out.jpg"))
+        w.input_with(mut app, .Activate { id: save_id }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+    } else {
+        apply_output_path(mut app, "out.jpg")
+        w.invalidate()
+    }
+    let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+    let .Some(r) = w.rect_of(convert_id) else { return 99u64 }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let started: u64 = 0
+    w.input_with(mut app, .Move { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+    w.input_with(mut app, .Down { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+    if take_pending_job(mut app) is .Some(_) { started += 1u64 }
+    if blur {
+        w.input_with(mut app, .Cancel, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+    }
+    if finish_while_held && app.converting {
+        apply_outcome(mut app, ConvertOutcome { ok: true, output: "out.jpg", error: "" })
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+    }
+    w.input_with(mut app, .Up { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+    if take_pending_job(mut app) is .Some(_) { started += 1u64 }
+    started
+}
+
+test "the click after Save As converts once, with or without a blur during the press" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.WindowHost } {
+        assert conversions_started(true, false, false) == 1u64
+        assert conversions_started(true, true, false) == 1u64
+    }
+}
+
+test "a conversion that finishes while Convert is still held is not started again on release" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.WindowHost } {
+        assert conversions_started(true, false, true) == 1u64
+    }
+}
+
+test "without a dialog Convert starts on release, and a cancelled press does nothing" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.WindowHost } {
+        assert conversions_started(false, false, false) == 1u64
+        assert conversions_started(false, true, false) == 0u64
+    }
+}
+
+test "only the next action after a dialog is armed" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.WindowHost } {
+        let s = State {}
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        update(mut s, .BrowseOutput, mut cmds)
+        assert s.after_dialog
+        update(mut s, .PollResult, mut cmds)
+        assert s.after_dialog
+        update(mut s, .PickFormat { index: 0 }, mut cmds)
+        assert !s.after_dialog
+    }
+}
+
+test "a press that opens the Replace confirmation cannot confirm it across the old Convert width" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.WindowHost } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-press")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        std.sys.write_text(out.clone(), "old")?
+        let sizes: [(f32, f32); 2] = [(560.0, 500.0), (480.0, 480.0)]
+        for (wpt, hpt) in sizes {
+            let app = State {}
+            apply_detected(mut app, .Csv)
+            app.file_view = true
+            app.input_path = input.clone()
+            app.output_path = out.clone()
+            // As if a dialog just returned: the next press starts on Down.
+            app.after_dialog = true
+            let w = ui.Scene.open<Msg>(256, wpt, hpt)
+            let sh = ui.Window.headless(.Dark)
+            let text = ui.OutlineText {}
+            let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+            let convert = ui.key("root").child("main").child("footer").child("convert_row").child("convert_btn")
+            let .Some(r) = w.rect_of(convert) else { assert false; return }
+            let cy = r.y + r.h * 0.5
+            let cx = r.x + r.w * 0.5
+            w.input_with(mut app, .Down { x: cx, y: cy }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+            // The press opened the confirmation instead of converting.
+            assert app.show_replace
+            assert !app.converting
+            assert app.job.is_none()
+            // Clicks across the whole old Convert width: none may confirm or start anything.
+            for fx in [0.1f32, 0.3f32, 0.5f32, 0.7f32, 0.9f32] {
+                let x = r.x + r.w * fx
+                w.input_with(mut app, .Down { x, y: cy }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+                w.input_with(mut app, .Up { x, y: cy }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+                assert !app.converting
+                assert app.job.is_none()
+            }
+            if !app.show_replace {
+                w.input_with(mut app, .Down { x: cx, y: cy }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+                w.input_with(mut app, .Up { x: cx, y: cy }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+            }
+            assert app.show_replace
+            let _ = w.step_with(app, mut sh, text, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+            let keep_both = ui.key("root").child("replace_dialog").child("center").child("middle").child("panel").child("keep_both_btn")
+            let .Some(kr) = w.rect_of(keep_both) else { assert false; return }
+            let kx = kr.x + kr.w * 0.5
+            let ky = kr.y + kr.h * 0.5
+            // Inside the 500 ms guard window even a direct click is ignored.
+            w.input_with(mut app, .Down { x: kx, y: ky }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+            w.input_with(mut app, .Up { x: kx, y: ky }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+            assert !app.converting
+            assert app.job.is_none()
+            // After the guard window the same click works.
+            app.replace_opened_ms = 0u64
+            w.input_with(mut app, .Down { x: kx, y: ky }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+            w.input_with(mut app, .Up { x: kx, y: ky }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, click_on)
+            assert app.converting
+            assert app.job is .Some(j) && j.keep_existing
+        }
+    }
+}
