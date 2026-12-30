@@ -48,6 +48,18 @@ xattr -d com.apple.quarantine bloodtype                              # the comma
 Needs Blood 0.0.19, macOS on Apple Silicon and the Xcode Command Line Tools. Only this platform
 has been tested. The file dialogs use Blood's `ui.desktop`.
 
+The project is pinned to Blood 0.0.19. If your default Blood is newer, the commands below fail on
+the `package.lock` pin. Select 0.0.19 for this shell first, installing it if needed, and leave the
+lock file as it is:
+
+```sh
+blood toolchain install 0.0.19   # only if `blood toolchain list` does not show it
+export BLOOD_TOOLCHAIN=0.0.19
+blood --version                  # should report 0.0.19
+```
+
+Then build:
+
 ```sh
 blood pkg fetch
 blood test
