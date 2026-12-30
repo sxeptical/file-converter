@@ -46,3 +46,232 @@ test "help, version and list" {
     assert parse(argv(["list"]))? is .List
     assert list_text().contains("Markdown → PDF")
 }
+
+test "a stop signal within a second of the first belongs to the same request; a later one forces" {
+    assert stop_step(0u64, 5u64) is .Begin
+    assert stop_step(100u64, 100u64 + 999_999_999u64) is .Ignore
+    assert stop_step(100u64, 100u64 + 1_000_000_000u64) is .Force
+    assert stop_step(100u64, 50u64) is .Ignore
+}
+
+test "a stop status is 128 plus the signal's number, and Ctrl+C is 130" {
+    assert stopped_status(0u32) == 130u8
+    assert stopped_status(2u32) == 130u8
+    assert stopped_status(1u32) == 129u8
+    assert stopped_status(3u32) == 131u8
+    assert stopped_status(15u32) == 143u8
+}
+
+/// A 120-second clip, long enough that a conversion of it is still running a second later.
+fn make_long_clip(move path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=120:size=640x480:rate=25", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", path] {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        let out = std.sys.run_bytes(cmd, 1_048_576u64)?
+        out.status is .Code(0)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "a hangup stops a staged conversion as Ctrl+C does, keeping the old output" {
+    // The signal is injected by the test layer: no real signal is sent. Without SIGHUP among the
+    // watched signals, the injected one is never seen and the conversion ends with status 0.
+    // `std.sys.Host` names `Signals.Live`, so the host's layers are listed one by one instead.
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("fc-hup")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = dir.join("clip.mp4")?
+        let output = dir.join("clip.mkv")?
+        assert file_converter.video.find_ffmpeg().is_some()
+        assert make_long_clip(input.clone())
+        std.sys.Fs.write(output, b"OLD CONTENT")?
+        let command = ConvertCommand {
+            input: input.clone(),
+            output: output.clone(),
+            from: "",
+            to: "",
+            options: file_converter.ConvertOptions {},
+        }
+        let staged_dir: str = dir.path()
+        let status: u8 = scope {
+            let stopper = fork {
+                // The signal is raised once the conversion is writing its staged output.
+                let reached = file_converter.wait_for_staged_write(staged_dir.clone(), 60u64)
+                if reached { std.sys.Signals.Test.inject(std.sys.Signal.Hup) }
+                reached
+            }
+            let outcome = try run_convert(command)
+            let reached = std.tasks.Task.join_ok(move stopper)
+            assert reached
+            outcome?
+        }
+        assert status == 129u8
+        assert std.sys.Fs.read_text(output)? == "OLD CONTENT"
+        // Only the clip and the old output remain: the staging file is gone.
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+        let pg = std.sys.command("/usr/bin/pgrep")
+        std.sys.arg(mut pg, "-f")
+        std.sys.arg(mut pg, input)
+        let left = std.sys.run_bytes(pg, 65_536u64)?
+        assert left.status == std.sys.Exit.Code { code: 1u8 }
+    }
+}
+
+/// Waits up to `seconds` until `path` holds text other than `old`.
+fn wait_until_changed(path: str, old: str, seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    while std.sys.Clock.now() < until {
+        let changed: bool = try {
+            std.sys.Fs.read_text(path)? != old
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        if changed { return true }
+    }
+    false
+}
+
+/// Whether `dir` holds any staging file left by a conversion.
+fn has_staging_file(dir: str) -> bool needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if listed is .Some(entries) {
+        for entry in entries {
+            if entry.name.starts_with(".fc-tmp.") { return true }
+        }
+    }
+    false
+}
+
+test "a signal arriving just as the conversion finishes leaves a committed output reported as success" {
+    // The in-memory signals layer injects SIGHUP with no real signal: the stopper raises it as
+    // soon as the new output is in place, exactly when the worker finishes. Whether the watcher
+    // reads it before closing or the watcher closes first, the committed output must be reported
+    // as success, never as cancelled, with no staging file left and the watcher closed.
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("fc-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let input = dir.join("in.json")?
+        let output = dir.join("out.csv")?
+        let out_path = output.clone()
+        std.sys.write_text(input, "[{\"a\":1}]")?
+        for _round in 0..8u64 {
+            std.sys.Fs.write(output, b"OLD CONTENT")?
+            let command = ConvertCommand {
+                input: input.clone(),
+                output: output.clone(),
+                from: "",
+                to: "",
+                options: file_converter.ConvertOptions {},
+            }
+            let status: u8 = scope {
+                let stopper = fork {
+                    let reached = wait_until_changed(out_path, "OLD CONTENT", 30u64)
+                    if reached { std.sys.Signals.Test.inject(std.sys.Signal.Hup) }
+                    reached
+                }
+                let outcome = try run_convert(command)
+                let reached = std.tasks.Task.join_ok(move stopper)
+                assert reached
+                outcome?
+            }
+            assert status == 0u8
+            assert std.sys.Fs.read_text(output)? == "a\n1\n"
+            assert !has_staging_file(dir.path())
+            assert std.sys.Signals.Test.open_count() == 0u64
+            assert std.sys.Fs.list(dir.path())?.len() == 2u64
+        }
+    }
+}
+
+test "a stop signal already pending when the conversion finishes is dropped on watcher close" {
+    // A finished conversion that has not closed its watcher yet must not turn a pending stop
+    // signal into a cancelled result, nor leave it behind to hit the process after the watcher
+    // closes. The in-memory signals layer shows the watcher is closed and the signal discarded.
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let job = file_converter.Job.new()
+        defer job.release()
+        let stopped = std.sync.Shared.new_atomic<u32>(0u32)
+        let first_at = std.sync.Shared.new_atomic<u64>(0u64)
+        let finished = std.sync.Shared.new_atomic<u32>(1u32)
+        let watcher = open_watcher()
+        assert watcher is .Some(_)
+        assert std.sys.Signals.Test.open_count() == 1u64
+        std.sys.Signals.Test.inject(std.sys.Signal.Hup)
+        let (poller, wake): (Option<std.sys.Poller>, FinishWake) = open_wakeup()
+        wake.release()
+        match move watcher {
+            .Some(w) => watch_signals(move w, poller, job, stopped, first_at, finished, ""),
+            .None => (),
+        }
+        assert std.sys.Signals.Test.open_count() == 0u64
+        assert stopped.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(.SeqCst) }) == 0u32
+        assert !job.is_cancelled()
+        std.sync.Shared.release_atomic(move stopped)
+        std.sync.Shared.release_atomic(move first_at)
+        std.sync.Shared.release_atomic(move finished)
+    }
+}
+
+test "the CLI still overwrites an existing output" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = std.test.TempDir.with_prefix("fc-cli-overwrite")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = dir.join("data.csv")?
+        let output = dir.join("out.json")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        std.sys.write_text(output.clone(), "OLD CONTENT")?
+        let command = ConvertCommand {
+            input: input.clone()
+            output: output.clone()
+            from: ""
+            to: ""
+            options: file_converter.ConvertOptions {}
+        }
+        let status = run_convert(command)?
+        assert status == 0u8
+        assert std.sys.Fs.read_text(output.clone())?.contains("\"a\": 1")
+    }
+}

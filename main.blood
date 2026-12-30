@@ -9,15 +9,23 @@ fn print(text: str) needs { std.sys.Stdio } {
 }
 
 /// Runs the command line and answers the exit status.
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } {
     try {
         match file_converter.cli.parse(args)? {
-            .Help => print(file_converter.cli.help_text()),
-            .Version => print("${file_converter.cli.VERSION}\n"),
-            .List => print(file_converter.cli.list_text()),
+            .Help => {
+                print(file_converter.cli.help_text())
+                0u8
+            }
+            .Version => {
+                print("${file_converter.cli.VERSION}\n")
+                0u8
+            }
+            .List => {
+                print(file_converter.cli.list_text())
+                0u8
+            }
             .Convert(c) => file_converter.cli.run_convert(c)?,
         }
-        0
     } catch {
         file_converter.cli.UsageError { message } => {
             std.sys.Stdio.eprintln("error: ${message}\n\nFor more information, try '--help'.")
@@ -31,7 +39,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.is_empty() {
             file_converter.gui.run_gui()

@@ -1,0 +1,203 @@
+namespace file_converter
+
+/// A JSON object of `members` members (`{"k0":1,"k1":1,...}`), built as text.
+fn huge_object_text(members: u64) -> str {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{")
+    for i in 0..members {
+        if i > 0 { text.push_str(",") }
+        text.push_str("\"k")
+        text.push_u64(i)
+        text.push_str("\":1")
+    }
+    text.push_str("}")
+    text.to_str() ?? ""
+}
+
+/// The message of the JSON error `src` fails with, or "" when it parses.
+fn parse_message(src: str, job: Job) -> str {
+    try {
+        let _parsed = file_converter.doc.json_parse(src, job)?
+        ""
+    } catch {
+        file_converter.doc.JsonError { message } => message.clone(),
+    }
+}
+
+/// Whether `dir` holds a staging file (`.fc-tmp.*`) that already has bytes in it: a conversion
+/// there has begun writing its output.
+fn staged_temp_has_bytes(dir: str) -> bool needs { std.sys.Fs } {
+    let folder: str = if dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+    let listed: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(folder)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if listed is .Some(entries) {
+        for entry in entries {
+            if entry.name.starts_with(".fc-tmp.") {
+                let size: u64 = try {
+                    std.sys.Fs.stat("${folder}${entry.name}")?.len
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if size > 0u64 { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Waits, for at most `seconds`, until `flag` is set. Answers whether it was set in time. Each
+/// look reads the flag, so the wait ends as soon as the event has happened.
+pub fn wait_for_flag(flag: std.sync.Shared<std.sync.Atomic<u64>>, seconds: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    while std.sys.Clock.now() < until {
+        if flag.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(.SeqCst) }) != 0u64 { return true }
+    }
+    false
+}
+
+/// Waits, for at most `seconds`, until a conversion in `dir` has begun writing its staged output.
+/// Answers whether it did in time.
+pub fn wait_for_staged_write(dir: str, seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    while std.sys.Clock.now() < until {
+        if staged_temp_has_bytes(dir) { return true }
+    }
+    false
+}
+
+/// Waits, for at most `seconds`, until a process whose command line matches `pattern` (as
+/// `pgrep -f`) exists. Answers whether one did in time.
+pub fn wait_for_process(pattern: str, seconds: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    while std.sys.Clock.now() < until {
+        let pg = std.sys.command("/usr/bin/pgrep")
+        std.sys.arg(mut pg, "-f")
+        std.sys.arg(mut pg, pattern)
+        let found = try {
+            let out = std.sys.run_bytes(pg, 65_536u64)?
+            out.status is .Code(0)
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if found { return true }
+    }
+    false
+}
+
+test "a stop request ends one huge object's parse within a fraction of a second" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let src = huge_object_text(400_000u64)
+        let job = Job.new()
+        let asked = std.sync.Shared.new_atomic<u64>(0u64)
+        let entered = std.sync.Shared.new_atomic<u64>(0u64)
+        let message: str = scope {
+            let stopper = fork {
+                let j = job.share()
+                let s = asked.share()
+                let e = entered.share()
+                // The stop is requested once the parse has been entered.
+                let reached = wait_for_flag(e, 10u64)
+                s.with(|a: std.sync.Atomic<u64>| a.store(std.sys.Clock.now(), .SeqCst))
+                j.request_cancel()
+                j.release()
+                std.sync.Shared.release_atomic(move s)
+                std.sync.Shared.release_atomic(move e)
+                reached
+            }
+            entered.with(|a: std.sync.Atomic<u64>| a.store(1u64, .SeqCst))
+            let text = parse_message(src, job)
+            let reached = std.tasks.Task.join_ok(move stopper)
+            assert reached
+            text
+        }
+        let finished = std.sys.Clock.now()
+        let stopped_at = asked.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(.SeqCst) })
+        std.sync.Shared.release_atomic(move asked)
+        std.sync.Shared.release_atomic(move entered)
+        job.release()
+        assert message == CANCELLED
+        assert finished - stopped_at < 1_000_000_000u64
+    }
+}
+
+test "a stop request ends a long string's parse" {
+    provide { std.sys.Host } {
+        let text = std.bytes.Bytes.new()
+        text.push_str("\"")
+        for _ in 0..(8u64 * 1024u64 * 1024u64) { text.push_byte('a') }
+        text.push_str("\"")
+        let job = Job.new()
+        job.request_cancel()
+        assert parse_message(text.to_str() ?? "", job) == CANCELLED
+        job.release()
+    }
+}
+
+test "a stop request is seen before the first member of an object" {
+    provide { std.sys.Host } {
+        let job = Job.new()
+        job.request_cancel()
+        assert parse_message("{\"a\":1}", job) == CANCELLED
+        job.release()
+    }
+}
+
+test "a stop request stops JSON-to-CSV rows before any row is written" {
+    provide { std.sys.Host } {
+        let parsing = Job.new()
+        defer Job.release(move parsing)
+        let records: Vec<file_converter.doc.Json> = match file_converter.doc.json_parse("[{\"a\":1},{\"b\":2}]", parsing)? {
+            .Arr(items) => items,
+            _ => [],
+        }
+        assert records.len() == 2
+        let stopped = Job.new()
+        stopped.request_cancel()
+        let out = std.bytes.Bytes.new()
+        let message = try {
+            let _columns = file_converter.doc.csv_rows_into(mut out, records, stopped)?
+            ""
+        } catch {
+            ConvertError { message } => message.clone(),
+        }
+        assert message == CANCELLED
+        assert out.len() == 0
+        stopped.release()
+    }
+}
+
+test "a stop request before a conversion writes nothing, for JSON-to-CSV and for images" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fc-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let json_in = dir.join("in.json")?
+        std.sys.write_text(json_in, "[{\"a\":1}]")?
+        let csv_out = dir.join("out.csv")?
+        let jpg_out = dir.join("out.jpg")?
+        let job = Job.new()
+        defer Job.release(move job)
+        job.request_cancel()
+        let json_message = try {
+            let _warnings = convert_with(json_in, csv_out, .Json, .Csv, ConvertOptions {}, job)?
+            ""
+        } catch {
+            ConvertError { message } => message.clone(),
+        }
+        // The image file does not exist: a stop request is seen before the input is read.
+        let missing = dir.join("missing.png")?
+        let image_message = try {
+            let _warnings = convert_with(missing, jpg_out, .Png, .Jpeg, ConvertOptions {}, job)?
+            ""
+        } catch {
+            ConvertError { message } => message.clone(),
+        }
+        assert json_message == CANCELLED
+        assert image_message == CANCELLED
+        assert !std.sys.Fs.exists(csv_out)?
+        assert !std.sys.Fs.exists(jpg_out)?
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
