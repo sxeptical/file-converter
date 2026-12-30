@@ -258,7 +258,7 @@ test "the converting row shows a spinner until progress is measured, then a bar 
         let long_conv = long_result_state()
         assert begin_conversion(mut long_conv)
         let conv_w = laid_out(long_conv, 560.0, 500.0)
-        assert conv_w.a11y.speak(ui.key("root").child("main").child("body").child("file_body").child("save_section").child("output_field_stack").child("output_field")).contains(long_conv.output_path.clone())
+        assert conv_w.a11y.speak(ui.key("root").child("main").child("body").child("file_body").child("save_section").child("output_field_stack").child("output_display_btn")).contains(long_conv.output_path.clone())
         let idle = laid_out(ready_state(), 560.0, 500.0)
         assert idle.rect_of(slot.child("cancel_btn")).is_none()
         assert idle.rect_of(slot.child("spinner")).is_none()
@@ -624,7 +624,7 @@ test "the window fits the 480x480 minimum with long paths, a long warning and Sh
         let body = root.child("main").child("body").child("file_body")
         assert w.rect_of(body.child("file_card").child("file_card_row").child("card_actions").child("browse_input")).is_some()
         assert w.rect_of(body.child("save_section").child("save_head").child("browse_output")).is_some()
-        assert w.a11y.speak(body.child("save_section").child("output_field_stack").child("output_field")).contains(s.output_path.clone())
+        assert w.a11y.speak(body.child("save_section").child("output_field_stack").child("output_display_btn")).contains(s.output_path.clone())
         assert w.rect_of(footer.child("convert_row").child("reveal_btn")).is_some()
         assert w.a11y.speak(footer.child("status_slot").child("status_area").child("status_card").child("status_row").child("status_texts").child("status_body_scroll").child("status_body")).contains("Check the result")
     }
@@ -1579,8 +1579,10 @@ test "an unfocused long output shows its shortened end; focusing reveals the rea
         let w = laid_out(app, 560.0, 484.0)
         let stack = ui.key("root").child("main").child("body").child("file_body").child("save_section").child("output_field_stack")
         let field = stack.child("output_field")
-        // Unfocused: the full path is the field's accessibility value (the display is shortened).
-        assert w.a11y.speak(field).contains(before.clone())
+        // Unfocused: a non-editable button shows the shortened path, full path as its value.
+        assert w.rect_of(stack.child("output_display_btn")).is_some()
+        assert w.rect_of(field).is_none()
+        assert w.a11y.speak(stack.child("output_display_btn")).contains(before.clone())
         let .Some(r) = w.rect_of(stack) else { assert false; return }
         let x = r.x + r.w * 0.5
         let y = r.y + r.h * 0.5
@@ -1589,29 +1591,13 @@ test "an unfocused long output shows its shortened end; focusing reveals the rea
         assert app.output_focused
         let sh = ui.Window.headless(.Dark)
         let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        assert w.rect_of(stack.child("output_display_btn")).is_none()
+        assert w.rect_of(field).is_some()
         w.input_with(mut app, .Key { key: .Char { ch: 122u32 } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
         // The edit lands in the real path (one char longer), never in the shortened display.
         assert app.output_path.len() == before.len() + 1u64
         assert app.output_path.contains("z")
         assert !app.output_path.starts_with("…")
-        // Keyboard-first entry against the shortened display: an append at the end maps
-        // onto the real path, a select-all paste replaces it whole, and a mid-string edit
-        // (ambiguous against the shortened form) is dropped rather than corrupting it.
-        let kb = long_result_state()
-        let kb_before = kb.output_path.clone()
-        let kb_cmds = ui.Cmds.new<Msg>()
-        let shown_kb = shorten_path(kb_before.clone(), 34u64)
-        update(mut kb, .OutputChanged { value: "${shown_kb}z" }, mut kb_cmds)
-        assert kb.output_focused
-        assert kb.output_path == "${kb_before}z"
-        let kb2 = long_result_state()
-        update(mut kb2, .OutputChanged { value: "relative/new.pdf" }, mut kb_cmds)
-        assert kb2.output_path == "relative/new.pdf"
-        let kb3 = long_result_state()
-        let kb3_before = kb3.output_path.clone()
-        update(mut kb3, .OutputChanged { value: "${shown_kb[0..10u64]}z${shown_kb[10u64..shown_kb.len()]}" }, mut kb_cmds)
-        assert kb3.output_focused
-        assert kb3.output_path == kb3_before
 
     }
 }
@@ -1734,5 +1720,107 @@ test "status cards handle accented, CJK and emoji warning text and file names" {
         let ew = laid_out(err_state, 560.0, 484.0)
         let .Some(err_sem) = ew.a11y.node(body_id) else { assert false; return }
         assert err_sem.label_len == "échec 💥: le fichier est parti".len().to_u32()
+    }
+}
+
+fn drive_output_edit(path: str, mode: u64) -> str needs { std.sys.Fs, std.sys.Clock, ui.desktop.Host, ui.WindowHost } {
+    let app = csv_state("/tmp/in.csv", path.clone())
+    let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+    let stack = ui.key("root").child("main").child("body").child("file_body").child("save_section").child("output_field_stack")
+    let btn = stack.child("output_display_btn")
+    let .Some(br) = w.rect_of(btn) else { return "no-button" }
+    let bx = br.x + br.w * 0.5
+    let by = br.y + br.h * 0.5
+    w.input_with(mut app, .Down { x: bx, y: by }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    w.input_with(mut app, .Up { x: bx, y: by }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+    let .Some(fr) = w.rect_of(stack.child("output_field")) else { return "no-field" }
+    let fx = fr.x + fr.w * 0.5
+    let fy = fr.y + fr.h * 0.5
+    w.input_with(mut app, .Down { x: fx, y: fy }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    w.input_with(mut app, .Up { x: fx, y: fy }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    if mode == 0u64 {
+        w.input_with(mut app, .Key { key: .Home }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Key { key: .Char { ch: 122u32 } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    } else if mode == 1u64 {
+        w.input_with(mut app, .Key { key: .Home }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Key { key: .Delete }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    } else if mode == 2u64 {
+        w.input_with(mut app, .Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Key { key: .Delete }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    } else if mode == 3u64 {
+        w.input_with(mut app, .Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Key { key: .Delete }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Commit { text: "pasted/name.pdf" }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    } else if mode == 4u64 {
+        w.input_with(mut app, .Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Commit { text: "pasted/name.pdf" }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    } else {
+        w.input_with(mut app, .Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Key { key: .Char { ch: 47u32 } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+    }
+    app.output_path.clone()
+}
+
+test "editing a long save path with real keys always edits the real path" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.WindowHost } {
+        let paths: [str; 3] = [
+            "/Users/steve/Documents/Projects/converter/a/very/long/path/that/keeps/going/out.mkv",
+            "/tmp/café-映画-🎬-une-longue-sortie-convertie.mkv",
+            "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaa.mkv",
+        ]
+        for path in paths {
+            assert drive_output_edit(path.clone(), 0u64) == "z${path}"
+            assert drive_output_edit(path.clone(), 1u64) == "${path[1..path.len()]}"
+            assert drive_output_edit(path.clone(), 2u64) == ""
+            assert drive_output_edit(path.clone(), 3u64) == "pasted/name.pdf"
+            assert drive_output_edit(path.clone(), 4u64) == "pasted/name.pdf"
+            assert drive_output_edit(path.clone(), 5u64) == "/"
+        }
+    }
+}
+
+test "Return on Convert after editing the save path converts" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.WindowHost } {
+        let dir = std.test.TempDir.with_prefix("fc-gui-enter")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let input = std.test.TempDir.join(dir, "data.csv")?
+        std.sys.write_text(input.clone(), "a,b\n1,2\n")?
+        let out = std.test.TempDir.join(dir, "out.json")?
+        let app = csv_state(input.clone(), out.clone())
+        let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        let stack = ui.key("root").child("main").child("body").child("file_body").child("save_section").child("output_field_stack")
+        let .Some(r) = w.rect_of(stack) else { assert false; return }
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        w.input_with(mut app, .Down { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Up { x, y }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Key { key: .Char { ch: 122u32 } }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert app.output_path.contains("z")
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        let convert = ui.key("root").child("main").child("footer").child("convert_row").child("convert_btn")
+        w.input_with(mut app, .Focus { id: convert }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Key { key: .Enter }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert app.converting
+        assert app.job.is_some()
+    }
+}
+
+test "Return on Choose a file opens the dialog" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, ui.WindowHost } {
+        let app = State {}
+        let w = ui.Scene.open<Msg>(256, 560.0, 500.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => draw_state_themed(s, mut v, .Dark) })
+        let browse = ui.key("root").child("main").child("body").child("empty_body").child("empty_middle").child("choose_group").child("browse_input")
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["pic.png"]))
+        w.input_with(mut app, .Focus { id: browse }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        w.input_with(mut app, .Key { key: .Enter }, { s, mut v => draw_state_themed(s, mut v, .Dark) }, on_for_scene)
+        assert app.input_path == "pic.png"
+        assert app.detected_format is .Some(.Png)
     }
 }

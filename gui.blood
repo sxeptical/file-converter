@@ -25,6 +25,7 @@ pub enum Msg {
     ReplaceBackdropClicked
     ToggleInputPath
     SetOutputFocused { focused: bool }
+    SubmitOutputPath
     SubmitTypedPath
     ConvertAgainClicked
     CancelClicked
@@ -178,21 +179,12 @@ fn refresh_suggested_output(mut s: State) needs { std.sys.Fs } {
     if !s.output_suggested || s.input_path.is_empty() {
         return
     }
+    s.output_focused = false
     let .Some(fmt) = s.selected_output else {
         return
     }
     let candidate = "${stem_of(s.input_path)}.${fmt.extension()}"
     s.output_path = file_converter.free_output_name(candidate)
-}
-
-/// Bytes the two strings share from the start, compared byte by byte (never sliced).
-fn common_prefix_bytes(a: str, b: str) -> u64 {
-    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
-    let i: u64 = 0u64
-    while i < n && a.byte(i) == b.byte(i) {
-        i += 1u64
-    }
-    i
 }
 
 fn detected_text(fmt: file_converter.Format) -> str {
@@ -422,6 +414,7 @@ pub fn begin_conversion(mut s: State) -> bool {
     s.job = .Some(move job)
     // The agreement (if any) was for this one conversion only.
     clear_agreement(mut s)
+    s.output_focused = false
     s.converting = true
     s.cancel_requested = false
     s.cancel_armed = false
@@ -1191,11 +1184,11 @@ priv fn empty_body(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.
                         v.stack("input_field_stack", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }, |mut v| {
                             let spec = field_spec(mut v, "input_field", theme, t, .Fill)
                             v.field("input_field", "", s.input_path, spec, |move val| Msg.InputChanged { value: move val })
+                            v.on_key(.Enter, ui.Mods {}, .SubmitTypedPath)
                             if s.input_path.is_empty() {
                                 placeholder_overlay(mut v, "input_placeholder", "Paste a file path", t)
                             }
                         })
-                        v.key(.Enter, ui.Mods {}, .SubmitTypedPath)
                     })
                     v.spacer("choose_path_right", .Fill, .Fixed { pt: 0.0 })
                 })
@@ -1395,27 +1388,37 @@ priv fn file_body(mut v: ui.View<Msg>, s: State, theme: ui.tokens.Theme, t: ui.T
                 ui.kit.button(mut v, "browse_output", "Change…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, .BrowseOutput)
             })
             v.stack("output_field_stack", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }, |mut v| {
-                let spec = field_spec(mut v, "output_field", theme, t, .Fill)
-                // Unfocused, the field is passed the middle-shortened path so the file name
-                // stays visible (an overlay cannot cover the field's own painted text, which
-                // the engine draws last — verified in renders). Focused, it is passed and
-                // edits only the real path; the full path is always its accessibility value.
-                let shown_output = if s.output_focused { s.output_path.clone() } else { shorten_path(s.output_path, 34u64) }
-                v.field("output_field", "", shown_output, spec, |move val| Msg.OutputChanged { value: move val })
-                if shown_output != s.output_path {
-                    v.describe(0u8, s.output_path)
-                }
-                if s.output_path.is_empty() {
-                    placeholder_overlay(mut v, "output_placeholder", "Output path", t)
-                }
-                if !s.output_focused && shown_output != s.output_path {
-                    // Only while the shortened display shows does a press get consumed, to
-                    // reveal the real path and focus the field (the arm re-focuses it);
-                    // every later press lands in the field normally.
-                    v.on_input(|move e| match e.kind {
-                        ui.InputKind.Down { .. } => ui.Reply.Send(Msg.SetOutputFocused { focused: true }),
-                        _ => ui.Reply.Pass
+                if s.output_focused || s.output_path.is_empty() || shorten_path(s.output_path, 34u64) == s.output_path {
+                    // Editing (or nothing to shorten): the real field, always holding the
+                    // real path — a shortened string is never passed to an editable field.
+                    let spec = field_spec(mut v, "output_field", theme, t, .Fill)
+                    v.field("output_field", "", s.output_path, spec, |move val| Msg.OutputChanged { value: move val })
+                    if s.output_focused {
+                        v.on_key(.Enter, ui.Mods {}, .SubmitOutputPath)
+                    }
+                    if s.output_path.is_empty() {
+                        placeholder_overlay(mut v, "output_placeholder", "Output path", t)
+                    }
+                } else {
+                    // Not editing: a non-editable button styled like the field, showing the
+                    // middle-shortened path (full path as its accessibility value). Click,
+                    // Return or Space swaps in the real field and focuses it. While
+                    // converting the whole body is disabled, so this stays non-interactive.
+                    let id = v.scope_id().child("output_display_btn")
+                    let st = v.style(ui.Style {
+                        font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left)
+                        bg: .Some(t.surface)
+                        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.05))
+                        pressed_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.12))
+                        color: .Some(t.text)
+                        border_w: 1.0
+                        border: .Some(t.border)
+                        radius: 8.0
+                        pad: ui.Insets.xy(10.0, 6.0)
+                        focus_for: id
                     })
+                    v.button_box("output_display_btn", shorten_path(s.output_path, 34u64), .Fill, .Fill, st, Msg.SetOutputFocused { focused: true })
+                    v.describe(0u8, s.output_path)
                 }
         })
     })
@@ -1602,7 +1605,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
     }
     // While a conversion runs the setup is locked: changing the file, format, options or
     // paths mid-run would show the old result on the new card. Cancel, polls and About still work.
-    if s.converting && (msg is .InputChanged { .. } || msg is .OutputChanged { .. } || msg is .BrowseInput || msg is .BrowseOutput || msg is .PickFormat { .. } || msg is .QualityChanged { .. } || msg is .CrfChanged { .. } || msg is .ToggleInputPath) {
+    if s.converting && (msg is .InputChanged { .. } || msg is .OutputChanged { .. } || msg is .BrowseInput || msg is .BrowseOutput || msg is .PickFormat { .. } || msg is .QualityChanged { .. } || msg is .CrfChanged { .. } || msg is .ToggleInputPath || msg is .SetOutputFocused { .. } || msg is .SubmitOutputPath) {
         return
     }
     match move msg {
@@ -1620,34 +1623,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
         }
         .OutputChanged { value } => {
-            if !s.output_focused && shorten_path(s.output_path, 34u64) != s.output_path {
-                // First keyboard edit against the shortened display (Tab focus): map it onto
-                // the real path where the mapping is unambiguous — an append or backspace at
-                // the end, or a select-all replacement sharing no prefix — and adopt focus
-                // either way; anything else is dropped and the field re-syncs to the real
-                // path next frame, so a shortened string can never become the path.
-                let shown = shorten_path(s.output_path, 34u64)
-                if value.len() > shown.len() && value.starts_with(shown) {
-                    let suffix = value[shown.len()..value.len()].clone()
-                    let real = s.output_path.clone()
-                    s.output_focused = true
-                    apply_output_path(mut s, "${real}${suffix}")
-                } else if value.len() < shown.len() && shown.starts_with(value) {
-                    let cut = shown.len() - value.len()
-                    let real = s.output_path.clone()
-                    let kept = real.len() - cut
-                    s.output_focused = true
-                    apply_output_path(mut s, real[0..kept].clone())
-                } else if common_prefix_bytes(value, shown) < 8u64 {
-                    s.output_focused = true
-                    apply_output_path(mut s, move value)
-                } else {
-                    s.output_focused = true
-                }
-            } else {
-                s.output_focused = true
-                apply_output_path(mut s, move value)
-            }
+            // Only the real field emits this, always holding the real path.
+            s.output_focused = true
+            apply_output_path(mut s, move value)
+        }
+        .SubmitOutputPath => {
+            s.output_focused = false
+            cmds.focus(ui.key("root").child("main").child("body").child("file_body").child("save_section").child("output_field_stack").child("output_display_btn"))
         }
         .SetOutputFocused { focused } => {
             s.output_focused = focused
@@ -1690,6 +1672,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                     let existed = file_converter.output_present(path)
                     let chosen = path.clone()
                     apply_output_path(mut s, move path)
+                    s.output_focused = false
                     if existed {
                         s.replace_agreed_path = chosen
                     }
