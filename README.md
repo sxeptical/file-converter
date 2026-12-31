@@ -1,191 +1,109 @@
-# Bloodtype — convert images, audio, documents and video
+# Bloodtype
 
-All conversions run locally on this Mac, written in
-[Blood](https://github.com/anomalyco/blood). Bloodtype was called File Converter up to 0.3.0.
-This is the Blood rewrite of the earlier Rust version, which remains in this repository's
-history at commit `8a2be17`.
+Convert images, audio, documents and video on your Mac — in a window or from the command line.
 
-All conversions except video run in-process with no network calls. Video uses the system `ffmpeg`.
+<img src="docs/images/window-empty.png" alt="The Bloodtype window, asking to choose a file to convert" width="560">
 
-Blood is early pre-alpha, so treat this program the same way.
+Written in [Blood](https://github.com/anomalyco/blood) and fully local: every
+conversion except video runs in-process with no network calls, and video uses
+the system `ffmpeg`. Blood is early pre-alpha, so treat this program the same
+way. The window images in this README are rendered by the app's own UI code,
+not screen captures.
 
-## Install (Apple Silicon, macOS 15 or later)
-
-Earlier releases ran on macOS 11 and later; this one needs macOS 15. On macOS 11 to 14, stay on
-v0.2.1.
-
-**App.** Download `Bloodtype-0.4.0-macOS.zip`, unzip it and drag `Bloodtype.app` to
-Applications. Bloodtype is a new app alongside File Converter: it does not replace or remove
-the old one — delete the old app yourself when you no longer need it.
-
-**Command line.** Download `bloodtype-v0.4.0-macos-arm64.tar.gz` and unpack it with
-`tar -xzf`. The archive also contains `file-convert`, a symlink to `bloodtype`, so existing
-scripts keep working.
-
-To check a download, put `SHA256SUMS.txt` beside it and run
-`shasum -a 256 --ignore-missing -c SHA256SUMS.txt`.
-
-**Opening an unsigned app.** The downloads are not signed with a Developer ID or notarized, so
-macOS blocks them the first time. On macOS 15 and later, Control-click then Open no longer gets
-past this. Instead:
-
-1. Open the app once and dismiss the warning.
-2. Go to System Settings → Privacy & Security, scroll to Security and click **Open Anyway**.
-3. Confirm with **Open Anyway** and your password or Touch ID.
-
-Or, if you trust the download, remove the quarantine mark in Terminal:
-
-```sh
-xattr -dr com.apple.quarantine "/Applications/Bloodtype.app"        # the app
-xattr -d com.apple.quarantine bloodtype                              # the command-line tool
-```
-
-**Video** also needs `ffmpeg` (`brew install ffmpeg`). It is looked for on `PATH`, then in
-`/opt/homebrew/bin` and `/usr/local/bin`.
-
-## Build
-
-Needs Blood 0.0.19, macOS on Apple Silicon and the Xcode Command Line Tools. Only this platform
-has been tested. The file dialogs use Blood's `ui.desktop`.
-
-The project is pinned to Blood 0.0.19. If your default Blood is newer, the commands below fail on
-the `package.lock` pin. Select 0.0.19 for this shell first, installing it if needed, and leave the
-lock file as it is:
-
-```sh
-blood toolchain install 0.0.19   # only if `blood toolchain list` does not show it
-export BLOOD_TOOLCHAIN=0.0.19
-blood --version                  # should report 0.0.19
-```
-
-Then build:
-
-```sh
-blood pkg fetch
-blood test
-blood build file_converter.main -o bloodtype
-```
-
-To make the release downloads (the app and the command-line archive) from that build:
-
-```sh
-sh packaging/package.sh /path/to/new/folder
-```
-
-## Use
-
-```sh
-./bloodtype                                  # open the window
-./bloodtype list                             # list supported conversions
-./bloodtype convert -i photo.png -o photo.jpg -q 85
-./bloodtype convert -i data.csv -o data.json
-./bloodtype convert -i video.mp4 -o video.webm --crf 18 -v
-./bloodtype convert -i mystery.bin -o out.wav -f flac -t wav
-```
-
-| Flag | Description |
-|------|-------------|
-| `-i, --input <PATH>` | Input file |
-| `-o, --output <PATH>` | Output file |
-| `-f, --from <FMT>` | Input format (otherwise from the extension, then the file header) |
-| `-t, --to <FMT>` | Output format (otherwise from the extension) |
-| `-q, --quality <0-100>` | JPEG quality (default 90) |
-| `--crf <VALUE>` | Video CRF (default 23) |
-| `-v, --verbose` | Progress messages on stderr |
-
-Ctrl+C (SIGINT), SIGTERM, SIGHUP (the terminal closing) or SIGQUIT (Ctrl+\) during a conversion
-stops it, leaves any existing output file as it was and exits with status 128 plus the signal's
-number: 130, 143, 129 or 131.
-
-A second stop signal at least one second after the first forces the command to end at once, with
-status 137. It first kills `ffmpeg` and removes this command's own temporary file. Stop signals
-within one second of the first are part of the same request, so one event that delivers two of them
-(a terminal closing sends SIGHUP twice, for example) does not force the exit.
-
-Output to a pipe, device or other special file has no signal handling: Ctrl+C just kills the command,
-as in earlier versions, and may leave a partly written output.
-
-The window itself is dark: Blood's UI package does not follow the macOS appearance setting, so it stays dark in Light Mode.
-
-In the window, **Cancel** (beside the progress) stops the running conversion, and closing the window or pressing Cmd+Q
-cancels it too. A progress bar appears where progress can be measured (most video, and audio other
-than Ogg); otherwise a spinner. After a successful conversion, **Show in Finder** selects the new
-file and **Convert another** starts again. The chosen file is shown by name on its card, and a long
-output path is repeated in shortened form under its field so its file name stays visible. If the
-output file already exists, Bloodtype asks first: **Keep both** saves under the next free name
-(shown on the button, such as `photo 2.jpg`), **Replace existing file** overwrites it, and a
-suggested name that is taken is renumbered automatically. A file created while a conversion is
-running is never overwritten either — the result is saved beside it under a free name.
-
-## Conversions
+## What it converts
 
 | Kind | Conversions |
 |------|-------------|
-| Image | PNG, JPEG, WEBP, BMP, GIF, TIFF: every format to every other |
-| Audio | MP3, FLAC, OGG (Vorbis or FLAC), AIFF → WAV |
-| Document | Markdown → HTML, PDF; HTML → PDF, text; text → HTML, PDF; CSV → JSON, TSV; JSON → CSV |
-| Video | MP4, MKV, WebM, MOV, AVI: every format to every other (needs `ffmpeg`) |
+| Image | PNG, JPEG, WEBP, BMP, GIF, TIFF — every format to every other |
+| Audio | MP3, FLAC, OGG, AIFF → **WAV only** (WAV is an output format; WAV → WAV is refused) |
+| Document | Markdown → HTML, PDF · HTML → PDF, text · Text → HTML, PDF · CSV → JSON, TSV · JSON → CSV (**PDF is output only**) |
+| Video | MP4, MKV, WebM, MOV, AVI — every format to every other (needs `ffmpeg`) |
 
-Converting a format to itself is refused, including WAV → WAV, as in the original.
+Converting a format to itself is refused.
+
+## Install
+
+Needs macOS 15 or later on Apple Silicon. On macOS 11–14, use v0.2.1 instead.
+Download from the [latest release](https://github.com/sxeptical/file-converter/releases/latest).
+
+**App:**
+
+1. Download `Bloodtype-0.4.0-macOS.zip`, unpack it, and drag `Bloodtype.app`
+   to Applications. It sits alongside the old File Converter app and does
+   not remove it.
+2. Open the app once and dismiss the warning.
+3. In System Settings → Privacy & Security, click **Open Anyway** (confirm
+   with your password or Touch ID) — the downloads are unsigned, so macOS
+   blocks the app the first time.
+
+Or, if you trust the download, remove the quarantine mark in Terminal:
+`xattr -dr com.apple.quarantine "/Applications/Bloodtype.app"`.
+
+Command line: download `bloodtype-v0.4.0-macos-arm64.tar.gz` and unpack it
+with `tar -xzf`.
+
+`ffmpeg` is only needed for video: `brew install ffmpeg`.
+
+To verify a download, put `SHA256SUMS.txt` beside it and run
+`shasum -a 256 --ignore-missing -c SHA256SUMS.txt`.
+
+Building from source is covered in [docs/building.md](docs/building.md).
+
+## Using it
+
+Choose a file (or paste a path and press Return), pick a format the window
+offers, adjust quality where shown, and press **Convert**. While converting,
+images show a spinner (progress isn't measured); most video and audio show a
+bar, and **Cancel** stops it. If the output already exists, choose
+**Keep both** or **Replace existing file**.
+
+| **1. File chosen** | **2. Converting** | **3. Done** |
+|---|---|---|
+| <img src="docs/images/window-chosen.png" alt="holiday.png chosen, converting to JPEG at quality 90, saving as holiday.jpg" width="240"> | <img src="docs/images/window-converting.png" alt="Conversion running, with a spinner and a Cancel button" width="240"> | <img src="docs/images/window-done.png" alt="Conversion complete, with Show in Finder and Convert again buttons" width="240"> |
+| `holiday.png` → `holiday.jpg` | Spinner / progress bar | **Show in Finder**, **Convert again** |
+
+From the command line:
+
+```sh
+bloodtype convert -i photo.png -o photo.jpg -q 85
+bloodtype list            # every supported conversion
+```
+
+See [docs/command-line.md](docs/command-line.md#usage) for the full flag list.
 
 ## Limits
 
-- Input files are limited to 256 MiB (not checked for video, which `ffmpeg` reads itself).
-- Images are limited to 67,108,864 pixels, and 16-bit samples are reduced to 8 bits.
-- Audio is limited to 268,435,456 samples (all channels together). Input files are read into
-  memory whole. Decoded samples are written as they are produced, except to a pipe or device.
-- A damaged or truncated FLAC file is converted as far as possible and reported with a warning;
-  the output is then incomplete or wrong in places. Truncation between frames cannot be detected in a
-  FLAC file that declares neither its length nor a checksum. Damage in other audio formats is not reported.
-- Cancelling takes effect within about a second, except while the Markdown parser or the image
-  decoder or encoder is running, which finish their step first (about 2 seconds for an 8192×8192
-  image or a 229 MB Markdown file in testing).
-- Files cannot be dragged onto the window: Blood's UI package does not deliver file drops.
-- MP3: free-format streams are refused. MPEG-2.5 is an unofficial extension of the MPEG standard.
-- OGG: Opus, Speex and chained Ogg FLAC are refused.
-- TIFF input: no BigTIFF, no planar layout, no JPEG or fax compression.
-- PDF output is text only, on A4. Text within the WinAnsi character set uses Times-Roman. Lines with
-  other characters use a subset of an installed macOS font (Arial Unicode, Apple SD Gothic Neo,
-  STHeiti or Apple Symbols), so results depend on the fonts present. Characters no font covers print
-  as `?` with a warning. Arabic, Hebrew, Indic, Thai, Khmer and
-  other scripts are not shaped or reordered. A warning covers the range U+0590 to U+109F, Khmer
-  and Arabic presentation forms, but not other scripts or combining accents.
-  Han characters are not chosen by language.
-- Markdown: a few contrived mixes of `~`, brackets and `<` render differently from the Rust version.
-- Output goes to a temporary `.fc-tmp.*` file beside the destination and replaces it only on
-  success. A process that is killed can leave that temporary file behind. Replacing a file keeps
-  its permission bits and follows a symbolic link, but does not keep hard links, ownership or
-  extended attributes. Devices and pipes are written directly.
+The ones people hit:
 
-## Layout
+- Input files are limited to 256 MiB (video is read by `ffmpeg` itself);
+  images to 67,108,864 pixels, with 16-bit samples reduced to 8 bits.
+- A damaged or truncated FLAC file converts as far as possible, with a
+  warning; the output may be incomplete.
+- Cancelling can take about 2 seconds on very large images or Markdown files,
+  while the current step finishes.
+- Files cannot be dragged onto the window, and the window is always dark.
+- PDF output is text only, on A4 and uncompressed; text outside WinAnsi
+  depends on installed macOS fonts, and some scripts are not shaped.
 
-| Files | Contents |
-|-------|----------|
-| `main.blood`, `cli.blood` | Entry point and command line |
-| `format.blood`, `detect.blood`, `convert.blood`, `common.blood` | Formats, detection, dispatch, limits |
-| `image_conv.blood`, `tiff*.blood`, `quantize.blood`, `gif_write.blood` | Images |
-| `audio_conv.blood`, `wav*.blood`, `aiff_decode.blood`, `flac_input*.blood` | Audio |
-| `mp3*.blood` | MP3 (MPEG audio Layers I to III) decoder |
-| `ogg_demux.blood`, `vorbis*.blood` | Ogg and Vorbis decoder |
-| `doc_*.blood`, `pdf_font.blood` | Documents, the PDF writer and font embedding |
-| `video_conv.blood` | Video through `ffmpeg` |
-| `gui.blood`, `gui_path.blood` | Window |
-| `job.blood` | Cancellation and progress shared by a conversion and its caller |
-| `packaging/` | App bundle description and release script |
+Full list: [docs/limits.md](docs/limits.md).
 
-## Credits and license
+## Blood vs Rust
 
-The design and behavior come from the Rust version of this project (commit `8a2be17`). Its README
-said MIT, but there is no `LICENSE` file, so none has been added.
+<img src="docs/images/blood-vs-rust-0.4.0.png" alt="Dot plot of median time ratios, Rust divided by Bloodtype, for 33 workloads in Bloodtype 0.4.0. Rust is faster in 21 workloads and Bloodtype in 12; the ringed PNG to JPEG and PDF points are not like-for-like" width="830">
 
-`flac_input_pkg_*.blood` and the entity table in `doc_entities.blood` come from Blood's
-`pkg/flac` and `pkg/md` under the MIT license; see `THIRD-PARTY-NOTICES.md`.
+On an Apple M4 (33 workloads — startup, image, audio and document; video
+excluded, as every version just runs `ffmpeg` — median of 12 runs each),
+Rust was faster in 21 and Bloodtype 0.4.0 in 12. Bloodtype leads on large
+CSV→JSON (1.8×) and text→HTML (1.7×); Rust leads on MP3/OGG→WAV (about 3×),
+JPEG→PNG and large Markdown→HTML. Ringed points are not like-for-like:
+PNG→JPEG, because the Rust app writes its JPEG output unbuffered, and →PDF,
+because Bloodtype 0.4.0 does not compress PDF streams.
 
-The MP3, Vorbis, WAV and AIFF code was written from format specifications, with the original
-program and `ffmpeg` used only to compare output. The 8 kHz MP3 band tables, which the ISO
-standards do not define, come from the format document "MPEG Layer3 Bitstream Syntax and
-Decoding" (mp3guessenc project). The people and tools writing those files were
-instructed not to read third-party decoder source and reported that they did not. Earlier
-versions that drew on such source were discarded before this rewrite was committed.
+## Credits and notices
 
-The FLAC decoder is Blood's, extended here to recover damaged files.
+Bloodtype is the Blood rewrite of the earlier Rust File Converter (in this
+repository's history at commit `8a2be17`); it was called File Converter up
+to 0.3.0. The FLAC decoder and HTML entity table are copied from Blood's
+`pkg/flac` and `pkg/md` under the MIT license — see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for the full list. There
+is no `LICENSE` file in this repository.

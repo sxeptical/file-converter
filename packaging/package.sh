@@ -21,10 +21,10 @@ codesign --verify --deep --strict "$APP"
 plutil -lint "$APP/Contents/Info.plist"
 ditto -c -k --norsrc --noextattr --keepParent "$APP" "$OUT/$ZIP"
 
-cp bloodtype README.md THIRD-PARTY-NOTICES.md "$STAGE/cli/"
+cp bloodtype docs/command-line.md THIRD-PARTY-NOTICES.md "$STAGE/cli/"
 ln -s bloodtype "$STAGE/cli/file-convert"
 COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname wheel --no-xattrs \
-    -czf "$OUT/$TAR" -C "$STAGE/cli" bloodtype file-convert README.md THIRD-PARTY-NOTICES.md
+    -czf "$OUT/$TAR" -C "$STAGE/cli" bloodtype file-convert command-line.md THIRD-PARTY-NOTICES.md
 
 (cd "$OUT" && shasum -a 256 "$ZIP" "$TAR" > SHA256SUMS.txt)
 cat "$OUT/SHA256SUMS.txt"
